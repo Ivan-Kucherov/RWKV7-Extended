@@ -1,0 +1,74 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# CUDA / C++ build artifacts (rwkv_cuda)
+rwkv_cuda/build/
+*.o
+*.obj
+*.dll
+*.lib
+*.exp
+*.ninja
+.ninja_deps
+.ninja_log
+*.cu.o
+
+# Checkpoints & Model Weights
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.onnx
+
+# Datasets & Memmap caches
+*.memmap
+*.idx
+*.npy
+*.npz
+*.parquet
+*.arrow
+data/
+datasets/
+
+# Logs & TensorBoard
+logs/
+runs/
+events.out.tfevents.*
+*.log
+wandb/
+
+# Application Runtime Data (sessions & recurrent states)
+app_data/
+app_data/states/
+app_data/sessions/
+
+# HuggingFace / Torch caches
+.cache/
+huggingface/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RWKV-Extended Studio v0.1 | RWKV-7 + K2-Horizon</title>
+  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <!-- KaTeX Math CSS & Scripts -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+  <!-- Marked Markdown Parser -->
+  <script src="https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js"></script>
+</head>
+<body>
+  <div class="app-layout">
+    <!-- Левая панель: Сессии -->
+    <aside class="sidebar-left">
+      <div class="brand">
+        <div class="brand-logo"><i class="fa-solid fa-brain"></i></div>
+        <div class="brand-info">
+          <h2>RWKV-Extended <span style="font-size: 11px; color: var(--accent-cyan); font-weight: 500;">v0.1</span></h2>
+          <span class="badge" id="mode-badge">MOCK 0 MB</span>
+        </div>
+      </div>
+
+      <button class="btn-new-chat" id="btn-new-session">
+        <i class="fa-solid fa-plus"></i> Новый диалог
+      </button>
+
+      <div class="sessions-header">
+        <span>История сессий</span>
+        <span class="sessions-count" id="sessions-count">0</span>
+      </div>
+
+      <div class="sessions-list" id="sessions-container">
+        <!-- Динамический список сессий -->
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="system-stats-preview">
+          <div><i class="fa-solid fa-microchip"></i> VRAM: <span id="vram-val">0.00 GB</span></div>
+          <div><i class="fa-solid fa-memory"></i> RAM: <span id="ram-val">0 MB</span></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Центральная область: Чат -->
+    <main class="chat-main">
+      <header class="chat-header">
+        <div class="chat-title-group">
+          <div class="title-row">
+            <h1 id="current-chat-title">Основной диалог</h1>
+            <div class="generation-status-badge idle" id="gen-status-badge">
+              <span class="status-pulse-dot"></span>
+              <span id="gen-status-text">Готов</span>
+            </div>
+          </div>
+          <span class="chat-subtitle" id="chat-subtitle">RWKV-7 (1.5B) Recurrent + K2-Horizon (0.9B) Bank</span>
+        </div>
+        <div class="header-actions">
+          <button class="btn-icon" id="btn-clear-chat" title="Очистить историю диалога">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+          <button class="btn-icon" id="btn-toggle-settings" title="Настройки гиперпараметров">
+            <i class="fa-solid fa-sliders"></i>
+          </button>
+        </div>
+      </header>
+
+      <div class="chat-messages" id="messages-container">
+        <!-- Сообщения диалога -->
+      </div>
+
+      <footer class="chat-input-area">
+        <div class="input-wrapper">
+          <textarea
+            id="user-input"
+            rows="1"
+            placeholder="Введите сообщение или задачу (Shift + Enter для новой строки)..."
+          ></textarea>
+          <button class="btn-stop" id="btn-stop" title="Остановить генерацию" style="display: none;">
+            <i class="fa-solid fa-stop"></i>
+          </button>
+          <button class="btn-send" id="btn-send" title="Отправить сообщение">
+            <i class="fa-solid fa-paper-plane"></i>
+          </button>
+        </div>
+        <div class="input-footer">
+          <span class="footer-telemetry" id="footer-tps">Готов к генерации</span>
+          <span class="footer-gate-preview" id="footer-gate">Гейт памяти: x1.00</span>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Правая панель: Гиперпараметры и Телеметрия -->
+    <aside class="sidebar-right" id="settings-sidebar">
+      <div class="settings-header">
+        <h3><i class="fa-solid fa-sliders"></i> Гиперпараметры</h3>
+        <button class="btn-close-settings" id="btn-close-settings"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <div class="settings-content">
+        <!-- 1. Управление гейтами -->
+        <div class="param-card highlight-card">
+          <div class="param-title">
+            <span><i class="fa-solid fa-bolt"></i> Усиление гейтов (&Delta;S)</span>
+            <span class="param-value" id="gate-val">0.10x</span>
+          </div>
+          <input type="range" id="gate-slider" min="0.0" max="3.0" step="0.05" value="0.10">
+          <div class="param-hints">
+            <span>0.0x (Solo RWKV)</span>
+            <span>0.10x (Фаза 2)</span>
+            <span>1.0x (База)</span>
+          </div>
+          <p class="param-desc">Масштабирует вектор &Delta;S_l при реинжекции знаний в ассоциативные матрицы RWKV-7.</p>
+        </div>
+
+        <!-- 2. Модули LLM и банка знаний -->
+        <div class="param-card">
+          <h4><i class="fa-solid fa-puzzle-piece"></i> Модули знаний</h4>
+          <div class="toggle-row">
+            <label for="bank-toggle">Банк знаний K2-Horizon</label>
+            <input type="checkbox" id="bank-toggle" checked>
+          </div>
+          <div class="toggle-row" style="margin-top: 8px; margin-bottom: 8px;">
+            <label for="chunk-highlight-toggle">Подсветка чанков банка (зел/красн)</label>
+            <input type="checkbox" id="chunk-highlight-toggle">
+          </div>
+          <div class="select-row">
+            <label>Устройство банка:</label>
+            <select id="bank-device-select">
+              <option value="cpu" selected>CPU (RAM оффлоад)</option>
+              <option value="cuda">GPU (CUDA)</option>
+            </select>
+          </div>
+          <p class="param-desc"><i class="fa-solid fa-circle-info"></i> Оффлоад K2-Horizon на CPU полностью освобождает VRAM для RWKV-7 на RTX 3060.</p>
+        </div>
+
+        <!-- 3. Параметры инференса RWKV -->
+        <div class="param-card">
+          <h4><i class="fa-solid fa-wand-magic-sparkles"></i> Параметры RWKV-7</h4>
+
+          <div class="toggle-row" style="margin-bottom: 12px;">
+            <label for="reasoning-toggle">Ризонинг (&lt;think&gt;)</label>
+            <input type="checkbox" id="reasoning-toggle">
+          </div>
+          
+          <div class="param-group">
+            <div class="param-title">
+              <span>Temperature</span>
+              <span class="param-value" id="temp-val">0.70</span>
+            </div>
+            <input type="range" id="temp-slider" min="0.1" max="1.5" step="0.05" value="0.7">
+          </div>
+
+          <div class="param-group">
+            <div class="param-title">
+              <span>Top-P</span>
+              <span class="param-value" id="topp-val">0.85</span>
+            </div>
+            <input type="range" id="topp-slider" min="0.1" max="1.0" step="0.05" value="0.85">
+          </div>
+
+          <div class="param-group">
+            <div class="param-title">
+              <span>Presence Penalty</span>
+              <span class="param-value" id="pres-val">0.30</span>
+            </div>
+            <input type="range" id="pres-slider" min="0.0" max="2.0" step="0.05" value="0.3">
+          </div>
+
+          <div class="param-group">
+            <div class="param-title">
+              <span>Max Tokens</span>
+              <span class="param-value" id="max-tokens-val">512</span>
+            </div>
+            <input type="range" id="max-tokens-slider" min="64" max="2048" step="64" value="512">
+          </div>
+        </div>
+
+        <!-- 4. Визуализатор слоев вентилей -->
+        <div class="param-card">
+          <h4><i class="fa-solid fa-chart-simple"></i> Вентили памяти по 24 слоям</h4>
+          <div class="gates-bars" id="gates-bars-container">
+            <!-- 24 динамических столбика -->
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
+</body>
+</html>
