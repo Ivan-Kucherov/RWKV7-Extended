@@ -19,6 +19,8 @@ class GenerationParams:
     gate_multiplier: float = 0.10
     # Включение/выключение банка знаний K2-Horizon
     enable_knowledge_bank: bool = True
+    # Включение/выключение многоконтурной памяти (Memory Bus)
+    enable_memory_bus: bool = True
     # Включение/выключение ризонинга по префиксу (<think> vs <think></think>)
     enable_reasoning: bool = False
     # Устройство для банка знаний: 'cpu' (для экономии VRAM) или 'cuda'
@@ -37,6 +39,8 @@ class ModelTelemetry:
     # Значения вентилей tanh(alpha_l) * multiplier по 24 слоям
     layer_gates: List[float] = field(default_factory=lambda: [0.0] * 24)
     active_knowledge_bank: bool = True
+    active_memory_bus: bool = False
+    memory_bus_loaded: bool = False
     knowledge_bank_device: str = "cpu"
     # Текущая фаза вычислений: "idle", "rwkv" (только RWKV), "knowledge_bank" (ожидание/расчет банка знаний)
     current_phase: str = "idle"
@@ -73,6 +77,11 @@ class BaseEngine(ABC):
     @abstractmethod
     def set_knowledge_bank_state(self, enabled: bool) -> None:
         """Включение/выключение банка знаний."""
+        pass
+
+    @abstractmethod
+    def set_memory_bus_state(self, enabled: bool) -> None:
+        """Включение/выключение многоконтурной памяти (Memory Bus)."""
         pass
 
     @abstractmethod

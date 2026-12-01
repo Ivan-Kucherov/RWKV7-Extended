@@ -42,7 +42,8 @@ class RWKVExtendedCLI:
             f"[yellow]Активная сессия:[/yellow] [bold white]{self.get_current_title()}[/bold white] "
             f"([dim]{self.current_session_id}[/dim])\n"
             f"[green]Множитель вентилей памяти:[/green] [bold white]x{self.params.gate_multiplier:.2f}[/bold white] | "
-            f"[magenta]Банк K2:[/magenta] [bold white]{'ВКЛЮЧЕН' if self.params.enable_knowledge_bank else 'ВЫКЛЮЧЕН'} ({self.params.knowledge_bank_device.upper()})[/bold white]\n"
+            f"[magenta]Банк K2:[/magenta] [bold white]{'ВКЛЮЧЕН' if self.params.enable_knowledge_bank else 'ВЫКЛЮЧЕН'} ({self.params.knowledge_bank_device.upper()})[/bold white] | "
+            f"[blue]Memory Bus:[/blue] [bold white]{'ВКЛЮЧЕНА' if self.params.enable_memory_bus else 'ВЫКЛЮЧЕНА'}[/bold white]\n"
             "[dim]Введите [bold]/help[/bold] для списка команд или начните диалог.[/dim]"
         )
         self.console.print(Panel(banner_text, border_style="cyan"))
@@ -63,6 +64,7 @@ class RWKVExtendedCLI:
         table.add_row("/clear", "Очистить историю сообщений текущей сессии")
         table.add_row("/gate <число>", "Установить множитель вентилей памяти (0.0..3.0)")
         table.add_row("/bank <on|off>", "Включить / выключить банк знаний K2-Horizon")
+        table.add_row("/memory <on|off>", "Включить / выключить многоконтурную память (Memory Bus)")
         table.add_row("/device <cpu|cuda>", "Перенести банк знаний на CPU или GPU")
         table.add_row("/params", "Показать и настроить параметры генерации (temp, top_p)")
         table.add_row("/telemetry", "Показать загрузку VRAM, RAM и значения вентилей")
@@ -161,6 +163,21 @@ class RWKVExtendedCLI:
         else:
             self.console.print("[red]Используйте: /bank on или /bank off[/red]")
 
+    def cmd_memory(self, val_str: str):
+        v = val_str.strip().lower()
+        if v in ("on", "1", "true", "вкл"):
+            self.params.enable_memory_bus = True
+            self.engine.set_memory_bus_state(True)
+            self.session_manager.update_session(self.current_session_id, params={"enable_memory_bus": True})
+            self.console.print("[green]Многоконтурная память (Memory Bus) активирована.[/green]")
+        elif v in ("off", "0", "false", "выкл"):
+            self.params.enable_memory_bus = False
+            self.engine.set_memory_bus_state(False)
+            self.session_manager.update_session(self.current_session_id, params={"enable_memory_bus": False})
+            self.console.print("[yellow]Многоконтурная память (Memory Bus) отключена.[/yellow]")
+        else:
+            self.console.print("[red]Используйте: /memory on или /memory off[/red]")
+
     def cmd_device(self, val_str: str):
         dev = val_str.strip().lower()
         if dev in ("cpu", "cuda", "cuda:0"):
@@ -180,6 +197,7 @@ class RWKVExtendedCLI:
         table.add_row("VRAM выделено (CUDA)", f"{tel.vram_used_gb:.2f} GiB")
         table.add_row("ОЗУ процесса (RAM)", f"{tel.ram_used_mb:.1f} MB")
         table.add_row("Банк знаний", f"{'ВКЛЮЧЕН' if tel.active_knowledge_bank else 'ОТКЛЮЧЕН'} ({tel.knowledge_bank_device.upper()})")
+        table.add_row("Многоконтурная память", f"{'ВКЛЮЧЕНА' if tel.active_memory_bus else 'ОТКЛЮЧЕНА'} (веса: {'OK' if tel.memory_bus_loaded else 'НЕТ'})")
         table.add_row("Множитель вентилей", f"x{self.params.gate_multiplier:.2f}")
 
         # Послойные вентили (первые 4 и последние 4)
@@ -231,6 +249,8 @@ class RWKVExtendedCLI:
                     self.cmd_gate(arg)
                 elif cmd == "/bank":
                     self.cmd_bank(arg)
+                elif cmd == "/memory":
+                    self.cmd_memory(arg)
                 elif cmd == "/device":
                     self.cmd_device(arg)
                 elif cmd == "/telemetry":

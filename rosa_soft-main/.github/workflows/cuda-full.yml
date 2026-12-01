@@ -1,0 +1,26 @@
+name: CUDA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cuda:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, cuda]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip ninja
+      - run: >-
+          python -m pip install --index-url https://download.pytorch.org/whl/cu128
+          torch==2.11.0
+      - name: Build CUDA extension
+        env:
+          USE_CUDA: "1"
+        run: python -m pip install --no-build-isolation -e ".[test]"
+      - run: python -m pytest -q

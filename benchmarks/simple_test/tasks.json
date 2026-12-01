@@ -1,0 +1,32 @@
+[
+  {
+    "id": 1,
+    "title": "Движение со смещением старта",
+    "answer": 6,
+    "problem": "Alice starts walking from home to school at a constant speed of 3 miles per hour. One hour later, Bob starts running from home to school along the same path at a constant speed of 6 miles per hour. They both arrive at school at the exact same time. How many miles is it from home to school?"
+  },
+  {
+    "id": 2,
+    "title": "Делители числа со степенью",
+    "answer": 16,
+    "problem": "How many positive integer divisors of 30^3 are odd?"
+  },
+  {
+    "id": 3,
+    "title": "Палиндромы с ограничением",
+    "answer": 5,
+    "problem": "How many 3-digit positive integer palindromes have no zero digits and a sum of digits equal to 11? (A palindrome is a number that reads the same forwards and backwards, such as 121.)"
+  },
+  {
+    "id": 4,
+    "title": "Алгебраическое разложение и перебор",
+    "answer": 10,
+    "problem": "How many integers n between 1 and 20 inclusive can be written in the form a + b + ab for some distinct positive integers a and b?"
+  },
+  {
+    "id": 5,
+    "title": "Арифметические прогрессии",
+    "answer": 276,
+    "problem": "Consider all infinite arithmetic sequences of integers with first term 4 and positive integer common difference d that contain both 16 and 28 as terms. Find the sum of the 10th terms of all such sequences."
+  }
+]

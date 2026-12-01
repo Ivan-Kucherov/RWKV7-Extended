@@ -7,6 +7,7 @@ from typing import Optional, Dict, Tuple, List, Union, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as cp
 from torch.utils.cpp_extension import load
 import torch._dynamo
 
@@ -523,22 +524,28 @@ def rwkv7_op(r, w, k, v, a, b, state=None, head_size=None, force_jit: bool = Fal
         head_size = HEAD_SIZE
     H = C // head_size
     N = head_size
-    
+
     cuda_op = _load_rwkv7_cuda_for_head_size(head_size, verbose=False)
     # Плиточное CUDA-ядро Ampere имеет размер тайла CHUNK_LEN=16.
     # Его можно использовать только если длина последовательности T кратна 16 (например, при обучении с чанками 128).
     # При T % 16 != 0 (включая инференс токен-за-токеном с T=1) паддинг стирает рекуррентное состояние затуханием,
     # поэтому используется математически точный PyTorch forward.
-    use_cuda = (cuda_op is not None and r.is_cuda and RWKV7_MODE == "bf16" and not force_jit and (T % CHUNK_LEN == 0))
-    
-    if use_cuda:
+    can_cuda = (cuda_op is not None and r.is_cuda and RWKV7_MODE == "bf16" and not force_jit and T >= CHUNK_LEN)
+
+    if can_cuda:
         orig_dtype = r.dtype
-        r, w, k, v, a, b = [t.to(torch.bfloat16) for t in (r, w, k, v, a, b)]
-        if state is not None:
-            state = state.to(dtype=torch.bfloat16, device=r.device).contiguous()
-        
-        out, final_state = cuda_op.apply(r, w, k, v, a, b, state)
-        return out.to(orig_dtype), final_state.to(orig_dtype)
+        T_cuda = (T // CHUNK_LEN) * CHUNK_LEN
+        T_rem = T - T_cuda
+        r_c, w_c, k_c, v_c, a_c, b_c = [t[:, :T_cuda].to(torch.bfloat16) for t in (r, w, k, v, a, b)]
+        st_c = state.to(dtype=torch.bfloat16, device=r.device).contiguous() if state is not None else None
+        out_c, mid_state = cuda_op.apply(r_c, w_c, k_c, v_c, a_c, b_c, st_c)
+        if T_rem == 0:
+            return out_c.to(orig_dtype), mid_state.to(orig_dtype)
+        r_t, w_t, k_t, v_t, a_t, b_t = [t[:, T_cuda:].view(B, T_rem, H, N) for t in (r, w, k, v, a, b)]
+        out_t, final_state = rwkv7_pytorch_forward(
+            r_t, w_t, k_t, v_t, a_t, b_t, mid_state.to(orig_dtype), T_rem, H, N
+        )
+        return torch.cat([out_c.to(orig_dtype), out_t.view(B, T_rem, C)], dim=1), final_state
     else:
         r_4d, w_4d, k_4d, v_4d, a_4d, b_4d = [t.view(B, T, H, N) for t in (r, w, k, v, a, b)]
         out_4d, final_state = rwkv7_pytorch_forward(r_4d, w_4d, k_4d, v_4d, a_4d, b_4d, state, T, H, N)
@@ -560,22 +567,38 @@ def rwkv7_pytorch_forward(
     T: int, H: int, N: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B = r.shape[0]
-    current_state = torch.zeros(B, H, N, N, dtype=r.dtype, device=r.device) if state is None else state.to(dtype=r.dtype).clone()
-    
+    orig_dtype = r.dtype
+    # При инференсе (без градиентов) аккумуляторы состояния считаем в float32 для защиты от деградации памяти
+    acc_dtype = torch.float32 if not r.requires_grad else orig_dtype
+    current_state = (
+        torch.zeros(B, H, N, N, dtype=acc_dtype, device=r.device)
+        if state is None else state.to(dtype=acc_dtype).clone()
+    )
+    r_acc, w_acc, k_acc, v_acc, a_acc, b_acc = [t.to(acc_dtype) for t in (r, w, k, v, a, b)]
+
     W_SCALE = -0.6065306597
+    if T == 1:
+        w_sig = torch.sigmoid(w_acc[:, 0])
+        decay = torch.exp(W_SCALE * w_sig).unsqueeze(-2)  # [B, H, 1, N]
+        vk = v_acc[:, 0].unsqueeze(-1) * k_acc[:, 0].unsqueeze(-2)
+        ab = a_acc[:, 0].unsqueeze(-1) * b_acc[:, 0].unsqueeze(-2)
+        current_state = current_state * decay + torch.matmul(current_state, ab) + vk
+        out_t = torch.matmul(current_state, r_acc[:, 0].unsqueeze(-1)).squeeze(-1)
+        return out_t.unsqueeze(1).to(orig_dtype), current_state
+
     out_list = []
     for t in range(T):
-        w_sig = torch.sigmoid(w[:, t])
+        w_sig = torch.sigmoid(w_acc[:, t])
         decay = torch.exp(W_SCALE * w_sig).unsqueeze(-2)  # [B, H, 1, N]
-        
-        vk = v[:, t].unsqueeze(-1) * k[:, t].unsqueeze(-2)
-        ab = a[:, t].unsqueeze(-1) * b[:, t].unsqueeze(-2)
-        
+
+        vk = v_acc[:, t].unsqueeze(-1) * k_acc[:, t].unsqueeze(-2)
+        ab = a_acc[:, t].unsqueeze(-1) * b_acc[:, t].unsqueeze(-2)
+
         current_state = current_state * decay + torch.matmul(current_state, ab) + vk
-        out_t = torch.matmul(current_state, r[:, t].unsqueeze(-1)).squeeze(-1)
+        out_t = torch.matmul(current_state, r_acc[:, t].unsqueeze(-1)).squeeze(-1)
         out_list.append(out_t)
-        
-    out = torch.stack(out_list, dim=1)
+
+    out = torch.stack(out_list, dim=1).to(orig_dtype)
     return out, current_state
 
 
@@ -637,12 +660,21 @@ class RWKV7aTimeMix(nn.Module):
             last_x = state['shift']
             init_att = state['att']
             
-        # 1. Временной сдвиг (Prepend Trick) с использованием оптимизированного Mix6 CUDA-ядра
-        x_ext = torch.cat([last_x, x], dim=1)
-        xr, xw, xk, xv, xa, xg = RWKV7_TMIX_MIX6_BF16_V5_CUDA(
-            x_ext, self.x_r, self.x_w, self.x_k, self.x_v, self.x_a, self.x_g
-        )
-        xr, xw, xk, xv, xa, xg = xr[:, 1:], xw[:, 1:], xk[:, 1:], xv[:, 1:], xa[:, 1:], xg[:, 1:]
+        # 1. Временной сдвиг: при T==1 быстрый поэлементный сдвиг без cat и лишнего ядра
+        if T == 1 and state is not None:
+            xx = last_x - x
+            xr = x + xx * self.x_r
+            xw = x + xx * self.x_w
+            xk = x + xx * self.x_k
+            xv = x + xx * self.x_v
+            xa = x + xx * self.x_a
+            xg = x + xx * self.x_g
+        else:
+            x_ext = torch.cat([last_x, x], dim=1)
+            xr, xw, xk, xv, xa, xg = RWKV7_TMIX_MIX6_BF16_V5_CUDA(
+                x_ext, self.x_r, self.x_w, self.x_k, self.x_v, self.x_a, self.x_g
+            )
+            xr, xw, xk, xv, xa, xg = xr[:, 1:], xw[:, 1:], xk[:, 1:], xv[:, 1:], xa[:, 1:], xg[:, 1:]
         
         r = self.receptance(xr)
         w = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
@@ -820,6 +852,25 @@ class DynamicMemoryProbes(nn.Module):
         # Объединяем головы H * d_h = 32 * 64 = 2048 -> [B, 8, 2048]
         return r_l.reshape(B, self.n_probes, self.n_heads * self.head_dim)
 
+    def forward_all_layers(
+        self,
+        states_stack: torch.Tensor,
+        h_last_stack: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Векторизованное считывание сразу по всем 24 слоям без питоновского цикла:
+            states_stack: [B, 24, 32, 64, 64]
+            h_last_stack: [B, 24, 2048]
+        Returns: [B, 24, n_probes=8, 2048]
+        """
+        B, L = states_stack.shape[0], states_stack.shape[1]
+        h_feat = self.shared_proj(h_last_stack)  # [B, L, 256]
+        delta_p = self.delta_proj(h_feat).view(B, L, self.n_probes, 1, self.head_dim)
+        scales = self.layer_scales.squeeze(1).unsqueeze(0)  # [1, L, 8, 1, 64]
+        p_all = self.p_base.unsqueeze(0) + delta_p * scales  # [B, L, 8, 32, 64]
+        r_all = torch.einsum('blmhd,blhdk->blmhk', p_all, states_stack)
+        return r_all.reshape(B, L, self.n_probes, self.n_heads * self.head_dim)
+
 
 class FactorizedQueryProjection(nn.Module):
     """
@@ -853,30 +904,27 @@ class FactorizedQueryProjection(nn.Module):
             nn.Linear(n_heads * head_dim, d_attn) for _ in range(n_layer)
         ])
 
-    def forward(self, r_all_layers: List[torch.Tensor]) -> torch.Tensor:
+    def forward(self, r_all_layers: Union[List[torch.Tensor], torch.Tensor]) -> torch.Tensor:
         """
         Args:
-            r_all_layers: список из 24 тензоров R_l формы [B, n_probes=8, 2048]
+            r_all_layers: список из 24 тензоров [B, 8, 2048] или единый тензор [B, 24, 8, 2048]
         Returns:
             Q: тензор запросов [B, n_layer=24, d_attn=512]
         """
-        B = r_all_layers[0].shape[0]
-        q_layers = []
+        r_stack = torch.stack(r_all_layers, dim=1) if isinstance(r_all_layers, list) else r_all_layers
+        B, L = r_stack.shape[0], r_stack.shape[1]
 
-        for l_idx, r_l in enumerate(r_all_layers):
-            # r_l: [B, 8, 32, 64] -> переставляем в [B, 32, 8, 64] -> [B, 32, 512]
-            r_heads = r_l.view(B, self.n_probes, self.n_heads, self.head_dim).permute(0, 2, 1, 3)
-            r_heads = r_heads.reshape(B, self.n_heads, self.n_probes * self.head_dim)
+        # [B, L, 8, 32, 64] -> [B, L, 32, 8, 64] -> [B, L, 32, 512]
+        r_heads = r_stack.view(B, L, self.n_probes, self.n_heads, self.head_dim).permute(0, 1, 3, 2, 4)
+        r_heads = r_heads.reshape(B, L, self.n_heads, self.n_probes * self.head_dim)
 
-            # Общая проекция голов: [B, 32, 64] -> [B, 2048]
-            head_out = self.head_proj(r_heads).reshape(B, self.n_heads * self.head_dim)
+        # Общая батчированная проекция голов: [B, L, 32, 64] -> [B, L, 2048]
+        head_out = self.head_proj(r_heads).reshape(B, L, self.n_heads * self.head_dim)
 
-            # Послойная проекция: [B, 2048] -> [B, 512]
-            q_l = self.layer_projs[l_idx](head_out)
-            q_layers.append(q_l)
-
-        # Стек по слоям: [B, 24, 512]
-        return torch.stack(q_layers, dim=1)
+        # Векторизованный GEMM по 24 слоям с сохранением исходных весов layer_projs
+        w_stack = torch.stack([p.weight for p in self.layer_projs], dim=0)  # [24, 512, 2048]
+        b_stack = torch.stack([p.bias for p in self.layer_projs], dim=0)    # [24, 512]
+        return torch.einsum('bld,lod->blo', head_out, w_stack) + b_stack.unsqueeze(0)
 
 
 class PerceiverSoftPromptAggregator(nn.Module):
@@ -941,17 +989,15 @@ class PerceiverSoftPromptAggregator(nn.Module):
         self.rms_norm = nn.RMSNorm(d_llm)
         self.scale_factor = nn.Parameter(torch.tensor(init_scale, dtype=torch.float32))
 
-    def forward(self, r_all_layers: List[torch.Tensor]) -> torch.Tensor:
+    def forward(self, r_all_layers: Union[List[torch.Tensor], torch.Tensor]) -> torch.Tensor:
         """
         Args:
-            r_all_layers: список из 24 тензоров R_l формы [B, 8, 2048]
+            r_all_layers: список из 24 тензоров R_l [B, 8, 2048] или тензор [B, 24, 8, 2048]
         Returns:
             E: софт-промпт [B, K=8, D_llm=1536]
         """
-        B = r_all_layers[0].shape[0]
-
-        # Собираем все 24 слоя: [B, 24, 8, 2048]
-        r_stack = torch.stack(r_all_layers, dim=1)
+        r_stack = torch.stack(r_all_layers, dim=1) if isinstance(r_all_layers, list) else r_all_layers
+        B = r_stack.shape[0]
 
         # Добавляем эмбеддинги слоев и проб: [B, 24, 8, 2048]
         r_embed = r_stack + self.layer_embed.unsqueeze(0) + self.probe_embed.unsqueeze(0)
@@ -1025,21 +1071,59 @@ class KnowledgeBankCrossAttention(nn.Module):
         )
         self.ln_ffn = nn.LayerNorm(d_attn)
 
-    def forward(self, q: torch.Tensor, bank_outputs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        q: torch.Tensor,
+        bank_outputs: torch.Tensor,
+        session_kv: Optional[torch.Tensor] = None,
+        source_type_embed: Optional[nn.Embedding] = None,
+        coverage_penalty: Optional[Any] = None,
+    ) -> torch.Tensor:
         """
         Args:
             q: тензор запросов RWKV-7 [B, 24, 512]
             bank_outputs: конкатенированные выходы слоев K2-Horizon [B, 32, 1536]
+            session_kv: опциональные слоты сессионной памяти [B, M_sess, 512]
+            source_type_embed: эмбеддинг типа источника (0=K2, 1=сессионная память)
+            coverage_penalty: регуляризатор Coverage Penalty для подавления дубликатов
         Returns:
             Z: извлеченные знания для каждого слоя [B, 24, 512]
         """
         # Проекция банка: [B, 32, 512]
         kv = self.bank_proj(bank_outputs)
 
+        # Единый Softmax на шине KV_bus при наличии сессионной памяти
+        attn_mask = None
+        num_bank_slots = kv.shape[1]
+        if session_kv is not None:
+            session_kv = session_kv.to(dtype=kv.dtype, device=kv.device)
+            if source_type_embed is not None:
+                bank_src_ids = torch.zeros((1, num_bank_slots), dtype=torch.long, device=kv.device)
+                kv = kv + source_type_embed(bank_src_ids).to(dtype=kv.dtype)
+            kv_bus = torch.cat([kv, session_kv], dim=1)  # [B, 32 + M_sess, 512]
+            if coverage_penalty is not None:
+                bias = coverage_penalty.compute_bias(
+                    session_kv.shape[1], device=kv_bus.device, dtype=kv_bus.dtype, batch_size=q.shape[0]
+                )  # [B, M_sess]
+                B_sz, Q_len, K_len = q.shape[0], q.shape[1], kv_bus.shape[1]
+                n_heads = self.cross_attn.num_heads
+                attn_mask = torch.zeros((B_sz, Q_len, K_len), device=kv_bus.device, dtype=kv_bus.dtype)
+                attn_mask[:, :, num_bank_slots:] = bias.unsqueeze(1)
+                attn_mask = attn_mask.repeat_interleave(n_heads, dim=0)  # [B * H, Q, K]
+        else:
+            kv_bus = kv
+
         # Cross-Attention
         q_norm = self.ln_q(q)
-        kv_norm = self.ln_kv(kv)
-        attn_out, _ = self.cross_attn(q_norm, kv_norm, kv_norm)
+        kv_norm = self.ln_kv(kv_bus)
+        if attn_mask is not None:
+            attn_out, attn_weights = self.cross_attn(
+                q_norm, kv_norm, kv_norm, attn_mask=attn_mask, need_weights=True, average_attn_weights=True
+            )
+            if coverage_penalty is not None and attn_weights is not None:
+                coverage_penalty.update(attn_weights[:, :, num_bank_slots:].mean(dim=1).detach())
+        else:
+            attn_out, _ = self.cross_attn(q_norm, kv_norm, kv_norm)
         x = q + attn_out
 
         # FFN
@@ -1067,29 +1151,36 @@ class LowRankStateReinjection(nn.Module):
         n_heads: int = 32,
         head_dim: int = 64,
         d_attn: int = 512,
-        rank: int = 4
+        rank: int = 4,
+        use_h_context: bool = False,
+        hidden_size: int = 2048,
+        use_state_rms: bool = False,
     ):
         super().__init__()
         self.n_layer = n_layer
         self.n_heads = n_heads
         self.head_dim = head_dim
         self.rank = rank
+        self.use_h_context = use_h_context
+        self.use_state_rms = use_state_rms
 
         # Эмбеддинги слоев [24, 512] и голов [32, 64]
         self.layer_embed = nn.Parameter(torch.randn(n_layer, d_attn) * 0.02)
         self.head_embed = nn.Parameter(torch.randn(n_heads, head_dim) * 0.02)
+        self.h_proj = nn.Linear(hidden_size, head_dim) if use_h_context else None
 
-        # Общий MLP: 576 -> 512 -> 512
-        in_dim = d_attn + head_dim
+        # Общий MLP: Pre-Norm
+        in_dim = d_attn + head_dim + (head_dim if use_h_context else 0)
         out_dim = 2 * rank * head_dim  # 2 * 4 * 64 = 512
+        self.in_norm = nn.RMSNorm(in_dim)
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, 512),
             nn.SiLU(),
             nn.Linear(512, out_dim)
         )
 
-        # Обучаемые скалярные гейты alpha_l, строго инициализированные нулем!
-        self.alpha = nn.Parameter(torch.zeros(n_layer))
+        # Небольшая ненулевая инициализация ускоряет старт градиента в MLP
+        self.alpha = nn.Parameter(torch.full((n_layer,), 0.05))
 
     def forward(
         self,
@@ -1114,25 +1205,67 @@ class LowRankStateReinjection(nn.Module):
         # head_cond: [1, 32, 64] -> [B, 32, 64]
         head_cond = self.head_embed.unsqueeze(0).expand(B, -1, -1)
 
-        # Общий вектор входа MLP: [B, 32, 576]
-        mlp_in = torch.cat([z_cond, head_cond], dim=-1)
+        # Общий вектор входа MLP с Pre-Norm: [B, 32, 576]
+        mlp_in = self.in_norm(torch.cat([z_cond, head_cond], dim=-1))
 
         # Выход MLP: [B, 32, 512]
         mlp_out = self.mlp(mlp_in)
 
-        # Разбиваем на u и v: [B, 32, 4, 64] и [B, 32, 4, 64]
+        # Разбиваем на u и v и применяем L2-нормализацию (||u_i v_i^T||_F = 1)
         factors = mlp_out.view(B, self.n_heads, 2, self.rank, self.head_dim)
-        u = factors[:, :, 0]
-        v = factors[:, :, 1]
+        u = F.normalize(factors[:, :, 0], dim=-1, eps=1e-6)
+        v = F.normalize(factors[:, :, 1], dim=-1, eps=1e-6)
 
         # Низкоранговое обновление Delta S: u @ v.T -> [B, 32, 64, 64]
-        delta_s = torch.einsum('b h r d, b h r k -> b h d k', u, v)
+        raw_delta_s = torch.einsum('b h r d, b h r k -> b h d k', u, v)
 
-        # Гейтированное сложение с zero-init: S^(c+1) = S^(c) + tanh(alpha_l) * Delta S_l
-        gate = torch.tanh(self.alpha[layer_idx])
-        updated_state_s = state_s + gate * delta_s
+        # Гейтированное сложение: S^(c+1) = S^(c) + tanh(alpha_l) * Delta S_l
+        gate = torch.tanh(self.alpha[layer_idx].float()).to(raw_delta_s.dtype)
+        gated_delta_s = gate * raw_delta_s
+        updated_state_s = state_s + gated_delta_s
 
-        return updated_state_s, delta_s
+        # Возвращаем gated_delta_s, чтобы L_norm штрафовал реальное изменение state_s
+        return updated_state_s, gated_delta_s
+
+    def forward_all_layers(
+        self,
+        z_all: torch.Tensor,
+        states_stack: torch.Tensor,
+        h_layers: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Векторизованная реинжекция сразу по всем 24 слоям без цикла:
+            z_all: [B, 24, 512]
+            states_stack: [B, 24, 32, 64, 64]
+        Returns:
+            updated_states: [B, 24, 32, 64, 64]
+            gated_deltas: [B, 24, 32, 64, 64]
+        """
+        B, L = z_all.shape[0], z_all.shape[1]
+        z_cond = (z_all + self.layer_embed.unsqueeze(0)).unsqueeze(2).expand(-1, -1, self.n_heads, -1)
+        head_cond = self.head_embed.unsqueeze(0).unsqueeze(0).expand(B, L, -1, -1)
+
+        if self.use_h_context and self.h_proj is not None:
+            if h_layers is not None:
+                h_ctx = self.h_proj(h_layers.to(dtype=z_cond.dtype)).unsqueeze(2).expand(-1, -1, self.n_heads, -1)
+            else:
+                h_ctx = torch.zeros((B, L, self.n_heads, self.head_dim), device=z_cond.device, dtype=z_cond.dtype)
+            mlp_in = self.in_norm(torch.cat([z_cond, head_cond, h_ctx], dim=-1))
+        else:
+            mlp_in = self.in_norm(torch.cat([z_cond, head_cond], dim=-1))
+
+        mlp_out = self.mlp(mlp_in)
+        factors = mlp_out.view(B, L, self.n_heads, 2, self.rank, self.head_dim)
+        u = F.normalize(factors[:, :, :, 0], dim=-1, eps=1e-6)
+        v = F.normalize(factors[:, :, :, 1], dim=-1, eps=1e-6)
+
+        raw_delta = torch.einsum('blhrd,blhrk->blhdk', u, v)
+        gates = torch.tanh(self.alpha.float()).to(raw_delta.dtype).view(1, L, 1, 1, 1)
+        if self.use_state_rms and states_stack.ndim == 5:
+            s_rms = states_stack.detach().float().pow(2).mean(dim=(-2, -1), keepdim=True).sqrt().clamp(0.1, 10.0)
+            gates = gates * s_rms.to(dtype=raw_delta.dtype)
+        gated_deltas = gates * raw_delta
+        return states_stack + gated_deltas, gated_deltas
 
 
 # =============================================================================
@@ -1175,6 +1308,11 @@ class RWKV7aLM(nn.Module):
         ])
         self.ln_out = nn.LayerNorm(n_embd)
         self.head = nn.Linear(n_embd, vocab_size, bias=False)
+        self.gradient_checkpointing = True
+        self.ckpt_stride = 1
+        self.use_cuda_graph = True
+        self._cg_cache = {}
+        self._cg_split_cache = {}
 
     def get_initial_states(self, batch_size: int, device: torch.device, dtype: Optional[torch.dtype] = None) -> List[Dict[str, Any]]:
         if dtype is None:
@@ -1198,8 +1336,234 @@ class RWKV7aLM(nn.Module):
         inputs_embeds: Optional[torch.Tensor] = None,
         states: Optional[List[Dict[str, Any]]] = None,
         targets: Optional[torch.Tensor] = None,
+        return_layer_hiddens: bool = True,
+        symbolic_contour: Optional[Any] = None,
+        compute_logits: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], List[Dict[str, Any]], Optional[torch.Tensor], torch.Tensor, List[torch.Tensor]]:
+        # Быстрый путь CUDA Graph для пошагового инференса (произвольный батч B, T=1)
+        if (
+            self.use_cuda_graph
+            and idx is not None
+            and inputs_embeds is None
+            and idx.ndim == 2
+            and idx.shape[1] == 1
+            and states is not None
+            and targets is None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and idx.is_cuda
+        ):
+            if symbolic_contour is None:
+                return self._forward_one_cuda_graph(idx, states, return_layer_hiddens)
+            elif self.n_layer >= 4:
+                return self._forward_one_cuda_graph_split(idx, states, symbolic_contour, return_layer_hiddens)
+
+        return self._forward_eager(idx, inputs_embeds, states, targets, return_layer_hiddens, symbolic_contour, compute_logits=compute_logits)
+
+    def _forward_one_cuda_graph(
+        self,
+        idx: torch.Tensor,
+        states: List[Dict[str, Any]],
         return_layer_hiddens: bool = True
-    ) -> Tuple[torch.Tensor, List[Dict[str, Any]], Optional[torch.Tensor], torch.Tensor, List[torch.Tensor]]:
+    ):
+        B = int(idx.shape[0])
+        att_dtype = states[0]['att']['att'].dtype
+        device = idx.device
+        cache_key = (B, device, att_dtype)
+        cache = self._cg_cache.get(cache_key) if isinstance(self._cg_cache, dict) else None
+
+        if cache is None:
+            cg_idx = torch.zeros((B, 1), dtype=torch.long, device=device)
+            cg_states = [
+                {
+                    'att': {
+                        'shift': states[l]['att']['shift'].clone(),
+                        'att': states[l]['att']['att'].clone(),
+                    },
+                    'ffn': {
+                        'shift': states[l]['ffn']['shift'].clone(),
+                    },
+                }
+                for l in range(self.n_layer)
+            ]
+            cg_logits = torch.empty((B, 1, self.vocab_size), dtype=self.head.weight.dtype, device=device)
+            cg_hiddens = [
+                torch.empty((B, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device=device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    out_logits, next_st, _, _, out_hiddens = self._forward_eager(
+                        cg_idx, None, cg_states, None, return_layer_hiddens=True
+                    )
+                    for l in range(self.n_layer):
+                        cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
+                        cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
+                        cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
+                    cg_logits.copy_(out_logits)
+                    for l in range(self.n_layer):
+                        cg_hiddens[l].copy_(out_hiddens[l])
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    out_logits, next_st, _, _, out_hiddens = self._forward_eager(
+                        cg_idx, None, cg_states, None, return_layer_hiddens=True
+                    )
+                    for l in range(self.n_layer):
+                        cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
+                        cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
+                        cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
+                    cg_logits.copy_(out_logits)
+                    for l in range(self.n_layer):
+                        cg_hiddens[l].copy_(out_hiddens[l])
+
+            torch.cuda.current_stream(device=device).wait_stream(s)
+            for l in range(self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+            cache = {
+                'device': device,
+                'att_dtype': att_dtype,
+                'graph': g,
+                'idx': cg_idx,
+                'states': cg_states,
+                'logits': cg_logits,
+                'hiddens': cg_hiddens,
+            }
+            if not isinstance(self._cg_cache, dict):
+                self._cg_cache = {}
+            self._cg_cache[cache_key] = cache
+
+        cg_states = cache['states']
+        if states[0]['att']['att'].data_ptr() != cg_states[0]['att']['att'].data_ptr():
+            for l in range(self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+
+        cache['idx'].copy_(idx)
+        cache['graph'].replay()
+        return cache['logits'], cg_states, None, None, (cache['hiddens'] if return_layer_hiddens else [])
+
+    def _forward_one_cuda_graph_split(
+        self,
+        idx: torch.Tensor,
+        states: List[Dict[str, Any]],
+        symbolic_contour: Any,
+        return_layer_hiddens: bool = True
+    ):
+        """
+        Двухсегментный CUDA Graph для пошагового инференса (B=1, T=1) с включённой памятью:
+          Граф 1: слои 0..2 -> символьный контур (ROSA+Engram) -> Граф 2: слои 3..23 + head.
+        """
+        B = int(idx.shape[0])
+        att_dtype = states[0]['att']['att'].dtype
+        device = idx.device
+        cache_key = (B, device, att_dtype)
+        cache = self._cg_split_cache.get(cache_key) if isinstance(self._cg_split_cache, dict) else None
+
+        if cache is None:
+            cg_idx = torch.zeros((B, 1), dtype=torch.long, device=device)
+            cg_states = [
+                {
+                    'att': {
+                        'shift': torch.zeros_like(states[l]['att']['shift']),
+                        'att': torch.zeros_like(states[l]['att']['att']),
+                    },
+                    'ffn': {
+                        'shift': torch.zeros_like(states[l]['ffn']['shift']),
+                    },
+                }
+                for l in range(self.n_layer)
+            ]
+            cg_x_mid = torch.empty((B, 1, self.n_embd), dtype=self.head.weight.dtype, device=device)
+            cg_v_first = torch.empty((B, 1, self.n_embd), dtype=self.head.weight.dtype, device=device)
+            cg_logits = torch.empty((B, 1, self.vocab_size), dtype=self.head.weight.dtype, device=device)
+            cg_hiddens = [
+                torch.empty((B, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+
+            def _run_deep():
+                x = cg_x_mid
+                v_first = cg_v_first
+                for l in range(3, self.n_layer):
+                    x, v_first, nst = self.blocks[l](x, cg_idx, v_first, state=cg_states[l])
+                    cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
+                    cg_states[l]['att']['att'].copy_(nst['att']['att'])
+                    cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
+                    cg_hiddens[l].copy_(x[:, -1, :])
+                cg_logits.copy_(self.head(self.ln_out(x)))
+
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device=device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    _run_deep()
+                g_deep = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_deep):
+                    _run_deep()
+
+            torch.cuda.current_stream(device=device).wait_stream(s)
+            # Восстанавливаем входные states после прогревочных прогонов захвата
+            for l in range(3, self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+            cache = {
+                'device': device,
+                'att_dtype': att_dtype,
+                'g_deep': g_deep,
+                'idx': cg_idx,
+                'states': cg_states,
+                'x_mid': cg_x_mid,
+                'v_first': cg_v_first,
+                'logits': cg_logits,
+                'hiddens': cg_hiddens,
+            }
+            if not isinstance(self._cg_split_cache, dict):
+                self._cg_split_cache = {}
+            self._cg_split_cache[cache_key] = cache
+
+        cg_states = cache['states']
+        if states[0]['att']['att'].data_ptr() != cg_states[0]['att']['att'].data_ptr():
+            for l in range(self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+
+        cache['idx'].copy_(idx)
+        # Слои 0..2 в eager (без второго CUDA Graph), затем symbolic_contour, затем один g_deep (3..23 + head)
+        x = self.emb(cache['idx'])
+        v_first = None
+        for l in range(3):
+            x, v_first, nst = self.blocks[l](x, cache['idx'], v_first, state=cg_states[l])
+            cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
+            cg_states[l]['att']['att'].copy_(nst['att']['att'])
+            cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
+            cache['hiddens'][l].copy_(x[:, -1, :])
+
+        x_sym = symbolic_contour(x, cache['idx'])
+        cache['x_mid'].copy_(x_sym)
+        cache['v_first'].copy_(v_first)
+        cache['g_deep'].replay()
+        return cache['logits'], cg_states, None, None, (cache['hiddens'] if return_layer_hiddens else [])
+
+    def _forward_eager(
+        self,
+        idx: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
+        states: Optional[List[Dict[str, Any]]] = None,
+        targets: Optional[torch.Tensor] = None,
+        return_layer_hiddens: bool = True,
+        symbolic_contour: Optional[Any] = None,
+        compute_logits: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], List[Dict[str, Any]], Optional[torch.Tensor], torch.Tensor, List[torch.Tensor]]:
+        raw_idx = idx if inputs_embeds is None else None
         if inputs_embeds is not None:
             x = inputs_embeds
             B, T, _ = x.shape
@@ -1215,16 +1579,46 @@ class RWKV7aLM(nn.Module):
         next_states = []
         layer_hiddens = []
         v_first = None
+        ckpt_stride = max(1, int(getattr(self, "ckpt_stride", 1)))
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
 
         for i, block in enumerate(self.blocks):
-            x, v_first, next_state = block(x, idx, v_first, state=states[i])
+            st_i = states[i]
+            if use_ckpt and (i % ckpt_stride == 0):
+                a_shift = st_i['att']['shift'] if st_i is not None else None
+                a_state = st_i['att']['att'] if st_i is not None else None
+                f_shift = st_i['ffn']['shift'] if st_i is not None else None
+                needs_grad = (
+                    x.requires_grad
+                    or (v_first is not None and v_first.requires_grad)
+                    or (a_state is not None and a_state.requires_grad)
+                )
+                if needs_grad:
+                    def _ckpt_block(x_in, idx_in, v_in, as_in, ast_in, fs_in, blk=block):
+                        st_arg = {'att': {'shift': as_in, 'att': ast_in}, 'ffn': {'shift': fs_in}} if as_in is not None else None
+                        ox, ov, nst = blk(x_in, idx_in, v_in, state=st_arg)
+                        return ox, ov, nst['att']['shift'], nst['att']['att'], nst['ffn']['shift']
+
+                    x, v_first, n_as, n_ast, n_fs = cp.checkpoint(
+                        _ckpt_block, x, idx, v_first, a_shift, a_state, f_shift, use_reentrant=False
+                    )
+                    next_state = {'att': {'shift': n_as, 'att': n_ast}, 'ffn': {'shift': n_fs}}
+                else:
+                    x, v_first, next_state = block(x, idx, v_first, state=st_i)
+            else:
+                x, v_first, next_state = block(x, idx, v_first, state=st_i)
+
             next_states.append(next_state)
+            if i == 2 and symbolic_contour is not None and raw_idx is not None:
+                x = symbolic_contour(x, raw_idx)
+            if getattr(self, "_gate_layer_idx", None) == i:
+                self._last_gate_hidden = x
             if return_layer_hiddens:
                 # Извлекаем скрытое состояние последнего токена чанка h_l^(c) in R^[B, 2048]
                 layer_hiddens.append(x[:, -1, :])
 
         x_out = self.ln_out(x)
-        logits = self.head(x_out)
+        logits = self.head(x_out) if (compute_logits or targets is not None) else None
 
         loss = None
         if targets is not None:
@@ -1419,11 +1813,28 @@ class K2HorizonKnowledgeBank(nn.Module):
 
         orig_device = inputs_embeds.device
         if self.hf_model is not None:
-            # Автоматическая синхронизация устройств при оффлоаде K2-Horizon на CPU
-            target_device = next(self.hf_model.parameters()).device
-            target_dtype = next(self.hf_model.parameters()).dtype
+            # Автоматическая синхронизация устройств при оффлоаде K2-Horizon на CPU (проверяем слои, а не embed_tokens/lm_head)
+            ref_mod = self.hf_model.model.layers if hasattr(self.hf_model, "model") and hasattr(self.hf_model.model, "layers") else self.hf_model
+            ref_param = next(ref_mod.parameters())
+            target_device = ref_param.device
+            target_dtype = ref_param.dtype
             inputs_device = inputs_embeds.to(device=target_device, dtype=target_dtype)
             pos_device = position_ids.to(device=target_device)
+
+            if hasattr(self.hf_model, "model"):
+                outputs = self.hf_model.model(
+                    inputs_embeds=inputs_device,
+                    position_ids=pos_device,
+                    output_hidden_states=True,
+                    return_dict=True,
+                )
+                hidden_states = outputs.hidden_states
+                selected_states = [
+                    hidden_states[l + 1].to(device=orig_device, dtype=inputs_embeds.dtype)
+                    for l in self.selected_layers
+                ]
+                o_bank = torch.cat(selected_states, dim=1)
+                return o_bank, None
 
             outputs = self.hf_model(
                 inputs_embeds=inputs_device,
@@ -1474,7 +1885,13 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         d_attn: int = 512,
         k_tokens: int = 8,
         n_probes: int = 8,
-        rank: int = 4
+        rank: int = 4,
+        enable_memory_bus: bool = False,
+        enable_arith_module: bool = False,
+        arith_group_size: int = 4,
+        arith_d_latent: int = 128,
+        arith_d_attn: int = 256,
+        arith_gate_threshold: float = 0.5,
     ):
         super().__init__()
         self.n_layer = n_layer
@@ -1486,6 +1903,7 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         self.k_tokens = k_tokens
         self.n_probes = n_probes
         self.rank = rank
+        self.enable_memory_bus = enable_memory_bus
 
         # 1. Рекуррентное ядро RWKV-7
         self.rwkv = rwkv_model if rwkv_model is not None else RWKV7aLM(
@@ -1513,6 +1931,240 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         self.state_reinjection = LowRankStateReinjection(
             n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, d_attn=d_attn, rank=rank
         )
+        if enable_memory_bus:
+            from src.memory.memory_bus import MultiContourMemoryBus
+            from src.memory.semantic_contour import DEFAULT_SEMANTIC_LAYERS
+            mem_layers = DEFAULT_SEMANTIC_LAYERS if n_layer >= 24 else tuple(range(n_layer))
+            self.memory_bus = MultiContourMemoryBus(
+                vocab_size=self.rwkv.vocab_size,
+                hidden_size=hidden_size,
+                d_attn=d_attn,
+                target_layers=mem_layers,
+            )
+            self.memory_bus.symbolic.rosa.set_frozen_embed(self.rwkv.emb)
+        else:
+            self.memory_bus = None
+
+        self.enable_arith_module = enable_arith_module
+        self.arith_gate_threshold = arith_gate_threshold
+        from src.arith_module import ArithmeticStateModule
+        arith_reinj = LowRankStateReinjection(
+            n_layer=n_layer,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            d_attn=arith_d_attn,
+            rank=rank,
+            use_h_context=True,
+            hidden_size=hidden_size,
+            use_state_rms=True,
+        )
+        arith_n_probes = 12
+        self.arith_module = ArithmeticStateModule(
+            reinjection=arith_reinj,
+            n_layer=n_layer,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            hidden_size=hidden_size,
+            n_probes=arith_n_probes,
+            group_size=arith_group_size,
+            d_latent=arith_d_latent,
+            d_attn=arith_d_attn,
+        )
+        self.arith_module.arith_probes = DynamicMemoryProbes(
+            n_layer=n_layer,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            n_probes=arith_n_probes,
+            hidden_size=hidden_size,
+        )
+
+    def apply_arithmetic_step(
+        self,
+        current_states: List[Dict[str, Any]],
+        layer_hiddens: List[torch.Tensor],
+        step_targets: Optional[Dict[str, torch.Tensor]] = None,
+        override_trigger_mask: Optional[torch.Tensor] = None,
+        recent_embeds: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[torch.Tensor], Optional[torch.Tensor]]:
+        from src.arith_module import OP_NOP
+        orig_dtype = current_states[0]['att']['att'].dtype
+        probes_mod = getattr(self.arith_module, "arith_probes", self.memory_probes)
+        probe_dtype = probes_mod.p_base.dtype
+
+        states_stack_raw = torch.stack([s['att']['att'] for s in current_states], dim=1)
+        states_base_det = states_stack_raw.detach()
+        hiddens_det = [h.detach() for h in layer_hiddens]
+        hiddens_stack = torch.stack(hiddens_det, dim=1).to(dtype=probe_dtype)
+        r_all = probes_mod.forward_all_layers(states_base_det.to(dtype=probe_dtype), hiddens_stack)
+
+        gate_logits = self.arith_module.predict_gate(hiddens_det)
+        gate_probs = torch.sigmoid(gate_logits.float())
+
+        if override_trigger_mask is not None:
+            trigger_mask = override_trigger_mask.to(dtype=torch.float32, device=gate_logits.device)
+        elif self.training:
+            hard = (gate_probs > self.arith_gate_threshold).float()
+            trigger_mask = hard - gate_probs.detach() + gate_probs
+        else:
+            trigger_mask = (gate_probs > self.arith_gate_threshold).float()
+
+        _, deltas_stack, extracted = self.arith_module(
+            r_all,
+            states_base_det,
+            trigger_mask=trigger_mask,
+            teacher_targets=step_targets if self.training else None,
+            layer_hiddens_stack=hiddens_stack,
+            recent_embeds=recent_embeds,
+        )
+        # Сохраняем градиент states_stack_raw (для LoRA в Фазе 3), не строя лишний граф в Фазе 2
+        updated_stack = states_stack_raw + deltas_stack.to(dtype=orig_dtype)
+        with torch.no_grad():
+            d_f = deltas_stack.detach().float()
+            s_f = states_base_det.float()
+            self._last_arith_delta_norm = float(d_f.norm().item())
+            if self.training and step_targets is not None:
+                active_b = (step_targets["gate"].to(d_f.device) > 0.5) & (step_targets["op"].to(d_f.device) != OP_NOP)
+            else:
+                active_b = (trigger_mask > 0.5)
+            if active_b.any():
+                d_act = d_f[active_b]
+                s_act = s_f[active_b]
+                rel = d_act.flatten(1).norm(dim=1) / (s_act.flatten(1).norm(dim=1) + 1e-6)
+                self._last_arith_rel_delta = float(rel.mean().item())
+                if d_act.shape[0] >= 2:
+                    flat_n = F.normalize(d_act.flatten(1), dim=-1)
+                    sim_mat = flat_n @ flat_n.T
+                    n_act = flat_n.shape[0]
+                    off_diag = (sim_mat.sum() - n_act) / (n_act * (n_act - 1))
+                    self._last_arith_cos_sim = float(off_diag.item())
+                else:
+                    self._last_arith_cos_sim = 0.0
+            else:
+                self._last_arith_rel_delta = 0.0
+                self._last_arith_cos_sim = 0.0
+        self._last_arith_gate_logits = gate_logits
+        self._last_arith_extracted = extracted
+        self._last_arith_trigger_mask = trigger_mask.detach()
+
+        arith_loss = None
+        if step_targets is not None:
+            arith_loss = self.arith_module.compute_loss(
+                extracted=extracted,
+                target_a=step_targets["a"],
+                target_b=step_targets["b"],
+                target_op=step_targets["op"],
+                gate_logits=gate_logits,
+                target_gate=step_targets["gate"],
+            )
+
+        next_states = [
+            {
+                'att': {'shift': current_states[l]['att']['shift'], 'att': updated_stack[:, l]},
+                'ffn': {'shift': current_states[l]['ffn']['shift']},
+            }
+            for l in range(self.n_layer)
+        ]
+        delta_list = [deltas_stack[:, l] for l in range(self.n_layer)]
+        return next_states, delta_list, arith_loss
+
+    def forward_chunk_with_triggers(
+            self,
+            chunk_idx: torch.Tensor,
+            states: List[Dict[str, Any]],
+            sym_hook: Optional[Any],
+            trigger_events: Optional[Dict[int, Dict[str, torch.Tensor]]] = None,
+            rwkv_frozen: bool = False,
+            prev_tail_ids: Optional[torch.Tensor] = None,
+            return_x_out: bool = False,
+            compute_logits: bool = True,
+        ):
+        """
+        Разбивает чанк [B, C] по позициям триггеров из trigger_events.
+        В каждой такой позиции запускает state_gate и при срабатывании обновляет S_l.
+        """
+        C = chunk_idx.shape[1]
+        if not trigger_events or not self.enable_arith_module:
+            logits_c, states, _, x_out_c, layer_hiddens = self.rwkv(
+                idx=chunk_idx, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook,
+                compute_logits=compute_logits,
+            )
+            if return_x_out:
+                return logits_c, x_out_c, states, layer_hiddens, [], []
+            return logits_c, states, layer_hiddens, [], []
+
+        split_points = sorted(p for p in trigger_events.keys() if 0 <= p < C)
+        if not split_points:
+            logits_c, states, _, x_out_c, layer_hiddens = self.rwkv(
+                idx=chunk_idx, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook,
+                compute_logits=compute_logits,
+            )
+            if return_x_out:
+                return logits_c, x_out_c, states, layer_hiddens, [], []
+            return logits_c, states, layer_hiddens, [], []
+
+        logits_parts = []
+        x_out_parts = []
+        arith_deltas = []
+        arith_losses = []
+        last_hiddens = []
+        start = 0
+
+        for pos in split_points:
+            sub_idx = chunk_idx[:, start : pos + 1]
+            no_grad_sub = rwkv_frozen and (not states[0]['att']['att'].requires_grad)
+            if no_grad_sub:
+                with torch.no_grad():
+                    logits_sub, states, _, x_out_sub, last_hiddens = self.rwkv(
+                        idx=sub_idx, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook,
+                        compute_logits=compute_logits,
+                    )
+            else:
+                logits_sub, states, _, x_out_sub, last_hiddens = self.rwkv(
+                    idx=sub_idx, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook,
+                    compute_logits=compute_logits,
+                )
+            if compute_logits:
+                logits_parts.append(logits_sub)
+            if return_x_out:
+                x_out_parts.append(x_out_sub)
+
+            # Окно последних W=32 токенов до pos включительно (из замороженных rwkv.emb)
+            win_len = getattr(self.arith_module, "win_len", 32)
+            with torch.no_grad():
+                if pos + 1 >= win_len:
+                    win_ids = chunk_idx[:, pos + 1 - win_len : pos + 1]
+                elif prev_tail_ids is not None:
+                    need_prev = win_len - (pos + 1)
+                    win_ids = torch.cat([prev_tail_ids[:, -need_prev:], chunk_idx[:, : pos + 1]], dim=1)
+                else:
+                    win_ids = chunk_idx[:, : pos + 1]
+                recent_embeds = self.rwkv.emb(win_ids).detach()
+
+            pre_s_list = [s['att']['att'].detach() for s in states]
+            states, d_list, l_arith = self.apply_arithmetic_step(
+                states, last_hiddens, step_targets=trigger_events[pos], recent_embeds=recent_embeds
+            )
+            arith_deltas.append((d_list, pre_s_list))
+            if l_arith is not None:
+                arith_losses.append(l_arith)
+            start = pos + 1
+
+        if start < C:
+            sub_idx = chunk_idx[:, start:C]
+            logits_sub, states, _, x_out_sub, last_hiddens = self.rwkv(
+                idx=sub_idx, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook,
+                compute_logits=compute_logits,
+            )
+            if compute_logits:
+                logits_parts.append(logits_sub)
+            if return_x_out:
+                x_out_parts.append(x_out_sub)
+
+        cat_logits = torch.cat(logits_parts, dim=1) if compute_logits else None
+        if return_x_out:
+            cat_x = torch.cat(x_out_parts, dim=1)
+            return cat_logits, cat_x, states, last_hiddens, arith_deltas, arith_losses
+        return cat_logits, states, last_hiddens, arith_deltas, arith_losses
 
     def count_adapter_parameters(self) -> Dict[str, int]:
         """Возвращает точный подсчет обучаемых параметров адаптеров."""
@@ -1523,6 +2175,8 @@ class HybridRWKV7KnowledgeBank(nn.Module):
             'cross_attn': sum(p.numel() for p in self.cross_attn.parameters() if p.requires_grad),
             'state_reinjection': sum(p.numel() for p in self.state_reinjection.parameters() if p.requires_grad)
         }
+        if self.memory_bus is not None:
+            counts['memory_bus'] = sum(p.numel() for p in self.memory_bus.parameters() if p.requires_grad)
         counts['total_adapters'] = sum(counts.values())
         return counts
 
@@ -1532,7 +2186,9 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         layer_hiddens: List[torch.Tensor],
         modality_dropout: float = 0.0,
         disable_knowledge_bank: bool = False,
-        shuffle_bank: bool = False
+        shuffle_bank: bool = False,
+        last_entropy: float = 0.0,
+        disable_memory_bus: bool = False
     ) -> Tuple[List[Dict[str, Any]], List[torch.Tensor]]:
         """
         Блочное извлечение знаний из K2-Horizon и инжекция в матрицы состояний RWKV-7:
@@ -1544,64 +2200,76 @@ class HybridRWKV7KnowledgeBank(nn.Module):
           6. Низкоранговая факторизация Delta S_l и гейтированное обновление состояния
         """
         B = layer_hiddens[0].shape[0]
+        use_memory = (self.memory_bus is not None) and (not disable_memory_bus)
 
-        # Контрольный бейзлайн (Ablation: Delta S = 0)
-        if disable_knowledge_bank:
+        # Контрольный бейзлайн (Ablation: Delta S = 0, когда выключены и банк, и шина памяти)
+        if disable_knowledge_bank and not use_memory:
             delta_states = [torch.zeros_like(s['att']['att']) for s in current_states]
             return current_states, delta_states
 
-        # Шаг 1: Чтение из матриц состояния каждого слоя
-        r_all_layers = []
-        for l in range(self.n_layer):
-            s_l = current_states[l]['att']['att']
-            h_l = layer_hiddens[l]
-            r_l = self.memory_probes(l, s_l, h_l)
-            r_all_layers.append(r_l)
+        # Шаг 1: Векторизованное чтение из матриц состояния всех 24 слоев
+        orig_state_dtype = current_states[0]['att']['att'].dtype
+        adapter_dtype = self.memory_probes.p_base.dtype
+        states_stack_orig = torch.stack([s['att']['att'] for s in current_states], dim=1)  # [B, 24, 32, 64, 64]
+        states_stack = states_stack_orig.to(dtype=adapter_dtype)
+        hiddens_stack = torch.stack(layer_hiddens, dim=1).to(dtype=adapter_dtype)           # [B, 24, 2048]
+        r_all_layers = self.memory_probes.forward_all_layers(states_stack, hiddens_stack)
 
         # Шаг 2: Формирование послойных запросов Q in R^[B, 24, 512]
         q = self.query_proj(r_all_layers)
 
-        # Шаг 3: Агрегация в непрерывный софт-промпт E in R^[B, 8, 1536]
-        e = self.perceiver(r_all_layers)
+        # Шаг 3-4: Агрегация в софт-промпт и вызов K2-Horizon (если не отключён)
+        if disable_knowledge_bank:
+            o_bank = torch.zeros(
+                (B, 4 * self.k_tokens, self.d_llm),
+                device=q.device,
+                dtype=q.dtype,
+            )
+        else:
+            e = self.perceiver(r_all_layers)
+            o_bank, _ = self.knowledge_bank(inputs_embeds=e)
 
-        # Шаг 4: Однопроходный вызов K2-Horizon (замороженная модель, 1 проход на чанк)
-        o_bank, _ = self.knowledge_bank(inputs_embeds=e)
-
-        # Контроль перемешивания знаний между примерами батча (Shuffle-Bank Test)
-        if shuffle_bank and B > 1:
-            perm = torch.randperm(B)
-            o_bank = o_bank[perm]
+            # Контроль перемешивания знаний между примерами батча (Shuffle-Bank Test)
+            if shuffle_bank and B > 1:
+                perm = torch.randperm(B)
+                o_bank = o_bank[perm]
 
         # Шаг 5: Multi-Head Cross-Attention -> Z in R^[B, 24, 512]
-        z = self.cross_attn(q, o_bank)
+        if use_memory:
+            session_kv = self.memory_bus.build_session_kv_and_update(
+                r_all_layers, q, last_entropy=last_entropy
+            )
+            z = self.cross_attn(
+                q,
+                o_bank,
+                session_kv=session_kv,
+                source_type_embed=self.memory_bus.source_type_embed,
+                coverage_penalty=self.memory_bus.coverage,
+            )
+        else:
+            z = self.cross_attn(q, o_bank)
 
-        # Шаг 6: Низкоранговая реинжекция в состояния слоев RWKV-7
+        # Шаг 6: Векторизованная низкоранговая реинжекция сразу по всем 24 слоям
+        apply_dropout = self.training and (random.random() < modality_dropout)
+        if apply_dropout:
+            updated_stack = states_stack
+            deltas_stack = torch.zeros_like(states_stack)
+        else:
+            updated_stack, deltas_stack = self.state_reinjection.forward_all_layers(z, states_stack)
+
         updated_states = []
         delta_states = []
-
-        # Modality Dropout (с вероятностью p зануляем Delta S)
-        apply_dropout = self.training and (random.random() < modality_dropout)
-
+        updated_stack_out = updated_stack.to(dtype=orig_state_dtype)
         for l in range(self.n_layer):
-            s_l = current_states[l]['att']['att']
-            z_l = z[:, l, :]
-
-            if apply_dropout:
-                delta_s = torch.zeros_like(s_l)
-                updated_s = s_l
-            else:
-                updated_s, delta_s = self.state_reinjection(l, z_l, s_l)
-
-            # Формируем обновленное состояние для следующего чанка
             next_state_l = {
                 'att': {
                     'shift': current_states[l]['att']['shift'],
-                    'att': updated_s
+                    'att': updated_stack_out[:, l]
                 },
                 'ffn': current_states[l]['ffn']
             }
             updated_states.append(next_state_l)
-            delta_states.append(delta_s)
+            delta_states.append(deltas_stack[:, l])
 
         return updated_states, delta_states
 
@@ -1611,16 +2279,37 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         initial_states: Optional[List[Dict[str, Any]]] = None,
         modality_dropout: float = 0.0,
         disable_knowledge_bank: bool = False,
-        shuffle_bank: bool = False
-    ) -> Tuple[List[torch.Tensor], List[Dict[str, Any]], List[List[torch.Tensor]], List[List[torch.Tensor]]]:
+        shuffle_bank: bool = False,
+        reset_memory_bus: bool = True,
+        disable_memory_bus: bool = False,
+        reset_mask: Optional[List[bool]] = None,
+        symbolic_only: bool = False,
+        chunk_trigger_events: Optional[List[Optional[Dict[int, Dict[str, torch.Tensor]]]]] = None,
+        return_arith_losses: bool = False,
+        detach_chunk_boundary: bool = False,
+    ):
         """
         Почанковая эволюция окна TBPTT (Truncated Backpropagation Through Time).
         Внутри чанка C=128 сохраняется 100% параллелизм RWKV-7.
         На границе чанка c вызывается банк знаний и обновляется состояние перед чанком c+1.
+
+        При detach_chunk_boundary=True (режим train_arith):
+        - внутри forward_chunk_with_triggers префикс до первого триггера идёт под no_grad;
+        - на границе между чанками вызов K2-Horizon + memory_bus оборачивается в no_grad и отвязывается
+          (.detach()), чтобы не строить дорогой граф автограда через замороженный банк знаний 0.9B.
         """
         device = token_chunks[0].device
         B = token_chunks[0].shape[0]
+        use_memory = (self.memory_bus is not None) and (not disable_memory_bus)
 
+        # 1. Сброс буферов шины памяти на границах новых эпизодов
+        if use_memory:
+            if reset_mask is not None:
+                self.memory_bus.reset_slots(reset_mask)
+            elif reset_memory_bus:
+                self.memory_bus.reset_session()
+
+        # 2. Инициализация или перенос рекуррентных состояний RWKV-7
         if initial_states is None:
             states = self.rwkv.get_initial_states(B, device)
         else:
@@ -1629,30 +2318,103 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         chunk_logits = []
         all_delta_states = []
         all_current_states = []
+        all_arith_losses = []
 
+        sym_hook = self.memory_bus.apply_symbolic_step if use_memory else None
         num_chunks = len(token_chunks)
+        rwkv_trainable = any(p.requires_grad for p in self.rwkv.parameters())
+
+        prev_tail_ids = None
         for c_idx, chunk_idx in enumerate(token_chunks):
-            # Прогон чанка через RWKV-7
-            logits_c, states, _, _, layer_hiddens = self.rwkv(
-                idx=chunk_idx, states=states, return_layer_hiddens=True
+            trig_ev = (
+                chunk_trigger_events[c_idx]
+                if chunk_trigger_events is not None and c_idx < len(chunk_trigger_events)
+                else None
             )
+
+            # Если чанк 0 стартует с нулей и в нём нет триггеров/символьного обучения/обучаемой LoRA,
+            # граф градиентов на этом прогоне не нужен.
+            skip_grad_chunk0 = (
+                c_idx == 0
+                and initial_states is None
+                and self.training
+                and not symbolic_only
+                and not trig_ev
+                and not rwkv_trainable
+            )
+            if skip_grad_chunk0:
+                with torch.no_grad():
+                    logits_c, states, _, _, layer_hiddens = self.rwkv(
+                        idx=chunk_idx,
+                        states=states,
+                        return_layer_hiddens=True,
+                        symbolic_contour=sym_hook,
+                    )
+            else:
+                # Прогон чанка с разбиением по точкам арифметических триггеров.
+                # При detach_chunk_boundary=True и замороженном RWKV префикс до первого триггера идёт без графа.
+                logits_c, states, layer_hiddens, c_arith_pairs, c_arith_losses = self.forward_chunk_with_triggers(
+                    chunk_idx=chunk_idx,
+                    states=states,
+                    sym_hook=sym_hook,
+                    trigger_events=trig_ev,
+                    rwkv_frozen=(detach_chunk_boundary and not rwkv_trainable),
+                    prev_tail_ids=prev_tail_ids,
+                )
+                for d_l, s_l in c_arith_pairs:
+                    all_delta_states.append(d_l)
+                    all_current_states.append(s_l)
+                all_arith_losses.extend(c_arith_losses)
+
+            win_len = getattr(self.arith_module, "win_len", 32) if getattr(self, "arith_module", None) is not None else 32
+            prev_tail_ids = chunk_idx[:, -win_len:].detach()
             chunk_logits.append(logits_c)
 
-            # Сохраняем текущие состояния
-            current_s_list = [s['att']['att'] for s in states]
-            all_current_states.append(current_s_list)
-
-            # Обновление состояния на границе чанка перед следующим чанком
+            # 3. Обновление состояния на границе чанка c -> c+1 через K2-Horizon и шину памяти
             if c_idx < num_chunks - 1:
-                states, delta_states = self.forward_chunk_knowledge(
-                    states,
-                    layer_hiddens,
-                    modality_dropout=modality_dropout,
-                    disable_knowledge_bank=disable_knowledge_bank,
-                    shuffle_bank=shuffle_bank
-                )
+                current_s_list = [s['att']['att'] for s in states]
+                all_current_states.append(current_s_list)
+                last_entropy = 0.0
+                if self.memory_bus is not None:
+                    with torch.no_grad():
+                        probs = F.softmax(logits_c[:, -1, :].float(), dim=-1)
+                        last_entropy = float(-(probs * torch.log(probs.clamp_min(1e-9))).sum(dim=-1).mean().item())
+
+                # Если обучаются только символьный контур или арифметический модуль,
+                # замороженный K2-Horizon (0.9B) и адаптеры не должны строить граф автограда.
+                if symbolic_only or detach_chunk_boundary:
+                    with torch.no_grad():
+                        states, delta_states = self.forward_chunk_knowledge(
+                            states,
+                            layer_hiddens,
+                            modality_dropout=modality_dropout,
+                            disable_knowledge_bank=disable_knowledge_bank,
+                            shuffle_bank=shuffle_bank,
+                            last_entropy=last_entropy,
+                            disable_memory_bus=disable_memory_bus,
+                        )
+                        states = [
+                            {
+                                'att': {'shift': s['att']['shift'].detach(), 'att': s['att']['att'].detach()},
+                                'ffn': {'shift': s['ffn']['shift'].detach()},
+                            }
+                            for s in states
+                        ]
+                else:
+                    states, delta_states = self.forward_chunk_knowledge(
+                        states,
+                        layer_hiddens,
+                        modality_dropout=modality_dropout,
+                        disable_knowledge_bank=disable_knowledge_bank,
+                        shuffle_bank=shuffle_bank,
+                        last_entropy=last_entropy,
+                        disable_memory_bus=disable_memory_bus,
+                    )
+
                 all_delta_states.append(delta_states)
 
+        if return_arith_losses:
+            return chunk_logits, states, all_delta_states, all_current_states, all_arith_losses
         return chunk_logits, states, all_delta_states, all_current_states
 
 
@@ -1669,12 +2431,17 @@ def compute_hybrid_loss(
       L = L_CE + beta * L_norm
       где L_norm = sum_l ( ||Delta S_l||_F^2 / (||S_l||_F^2 + eps) )
     """
-    # 1. Почанковый Cross-Entropy (экономит VRAM по сравнению с гигантским тензором)
+    # 1. Почанковый Cross-Entropy (с защитой от NaN при 100% замаскированных таргетах -100)
     ce_losses = []
     for logits_c, targets_c in zip(chunk_logits, target_chunks):
-        loss_c = F.cross_entropy(logits_c.view(-1, logits_c.size(-1)), targets_c.view(-1))
-        ce_losses.append(loss_c)
-    l_ce = torch.stack(ce_losses).mean()
+        flat_t = targets_c.reshape(-1)
+        if (flat_t != -100).any():
+            loss_c = F.cross_entropy(logits_c.reshape(-1, logits_c.size(-1)), flat_t, ignore_index=-100)
+            ce_losses.append(loss_c)
+    if len(ce_losses) > 0:
+        l_ce = torch.stack(ce_losses).mean()
+    else:
+        l_ce = chunk_logits[0].sum() * 0.0
 
     # 2. Регуляризатор нормы низкорангового обновления
     norm_losses = []

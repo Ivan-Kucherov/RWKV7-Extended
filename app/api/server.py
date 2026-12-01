@@ -50,6 +50,7 @@ class ChatStreamRequest(BaseModel):
 class ConfigUpdateRequest(BaseModel):
     gate_multiplier: Optional[float] = None
     enable_knowledge_bank: Optional[bool] = None
+    enable_memory_bus: Optional[bool] = None
     knowledge_bank_device: Optional[str] = None
 
 
@@ -158,6 +159,8 @@ def create_app(engine: Optional[BaseEngine] = None, storage_dir: str = "app_data
             eng.set_gate_multiplier(req.gate_multiplier)
         if req.enable_knowledge_bank is not None:
             eng.set_knowledge_bank_state(req.enable_knowledge_bank)
+        if req.enable_memory_bus is not None:
+            eng.set_memory_bus_state(req.enable_memory_bus)
         if req.knowledge_bank_device is not None:
             eng.set_device_placement("knowledge_bank", req.knowledge_bank_device)
         return eng.get_telemetry()
@@ -271,13 +274,24 @@ def create_app(engine: Optional[BaseEngine] = None, storage_dir: str = "app_data
     return app
 
 
-def run_server(host: str = "0.0.0.0", port: int = 8000, mock: bool = True):
+def run_server(
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    mock: bool = True,
+    adapter_ckpt: Optional[str] = None,
+    memory_ckpt: Optional[str] = None,
+):
     """Точка запуска Uvicorn сервера."""
     if mock:
         engine = MockHybridEngine()
     else:
         from app.engine.hybrid_engine import HybridProductionEngine
-        engine = HybridProductionEngine(lazy_load=True)
+        kwargs = {"lazy_load": True}
+        if adapter_ckpt:
+            kwargs["adapter_ckpt_path"] = adapter_ckpt
+        if memory_ckpt:
+            kwargs["memory_ckpt_path"] = memory_ckpt
+        engine = HybridProductionEngine(**kwargs)
 
     app = create_app(engine=engine)
     print("=" * 70)
@@ -293,6 +307,14 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--production", action="store_true", help="Запуск с реальной загрузкой моделей (иначе Mock)")
+    parser.add_argument("--adapter_ckpt", type=str, default=None, help="Путь к чекпоинту адаптеров")
+    parser.add_argument("--memory_ckpt", type=str, default=None, help="Путь к чекпоинту memory_bus")
     args = parser.parse_args()
 
-    run_server(host=args.host, port=args.port, mock=not args.production)
+    run_server(
+        host=args.host,
+        port=args.port,
+        mock=not args.production,
+        adapter_ckpt=args.adapter_ckpt,
+        memory_ckpt=args.memory_ckpt,
+    )

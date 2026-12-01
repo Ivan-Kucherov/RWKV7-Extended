@@ -26,22 +26,30 @@ from torch.utils.data import DataLoader
 
 from src.phase2_lightning_module import Phase2LightningModule
 from src.phase2_dataset import NuminaMathTBPTTDataset, TBPTTCollateFn
-from src.phase2_callbacks import Phase2DetailedProgressBar, Phase2AdapterCheckpointCallback, Phase2GateMonitorCallback
+from src.phase2_callbacks import (
+    Phase2DetailedProgressBar,
+    Phase2AdapterCheckpointCallback,
+    Phase2GateMonitorCallback,
+    Phase2RichLoggerCallback,
+)
+from transformers import AutoTokenizer
 
 
 def train_phase2():
     parser = argparse.ArgumentParser(description="Фаза 2: Выравнивание адаптеров RWKV-7 и K2-Horizon")
-    parser.add_argument("--exp_name", type=str, default="exp_001_phase2_alignment", help="Имя эксперимента для логов")
+    parser.add_argument("--exp_name", type=str, default="exp_002_phase2_alignment", help="Имя эксперимента для логов")
     parser.add_argument("--batch_size", type=int, default=4, help="Размер микробатча")
     parser.add_argument("--accumulate", type=int, default=8, help="Шаги аккумуляции градиента (эффективный батч = 32)")
-    parser.add_argument("--lr", type=float, default=2e-4, help="Скорость обучения AdamW")
-    parser.add_argument("--beta_norm", type=float, default=0.01, help="Коэффициент штрафа нормы Фробениуса")
+    parser.add_argument("--lr", type=float, default=1e-4, help="Скорость обучения AdamW")
+    parser.add_argument("--beta_norm", type=float, default=0.005, help="Коэффициент штрафа нормы Фробениуса")
     parser.add_argument("--lambda_uld", type=float, default=0.5, help="Коэффициент ULD-дистилляции Вассерштейна")
     parser.add_argument("--max_steps", type=int, default=20000, help="Максимальное число шагов обучения")
-    parser.add_argument("--save_every", type=int, default=1000, help="Интервал сохранения адаптеров")
+    parser.add_argument("--save_every", type=int, default=500, help="Интервал сохранения адаптеров")
     parser.add_argument("--memmap_dir", type=str, default=r"G:\datasets\NuminaMath-CoT\memmap_phase2", help="Каталог Memmap датасета")
     parser.add_argument("--teacher_cache", type=str, default=r"G:\datasets\NuminaMath-CoT\teacher_top64_cache.pt", help="Кэш логитов учителя (опционально)")
     parser.add_argument("--phase1_ckpt", type=str, default="checkpoints/phase1/phase1_adapter_best_v1.pt", help="Чекпоинт Фазы 1")
+    parser.add_argument("--phase2_ckpt", type=str, default=None, help="Чекпоинт Фазы 2 для продолжения обучения")
+    parser.add_argument("--skip_steps", type=int, default=0, help="Пропустить первые N шагов (чтобы идти по новым данным)")
     parser.add_argument("--k2_path", type=str, default=r"G:\models\K2-Horizon-0.9B", help="Путь к K2-Horizon")
     parser.add_argument("--rwkv_path", type=str, default=r"G:\models\RWKV7-G1k-1.5B-20260930", help="Путь к RWKV-7")
     parser.add_argument("--num_workers", type=int, default=0, help="Число воркеров DataLoader")
@@ -70,8 +78,14 @@ def train_phase2():
         max_samples=args.max_samples
     )
     collate_fn = TBPTTCollateFn(randomize_c0=True, dataset=dataset)
+    train_dataset = dataset
+    if args.skip_steps > 0:
+        skip_samples = args.skip_steps * args.batch_size * args.accumulate
+        if skip_samples < len(dataset):
+            print(f"  • Пропуск первых {args.skip_steps} шагов ({skip_samples} примеров) — старт со свежих данных")
+            train_dataset = torch.utils.data.Subset(dataset, range(skip_samples, len(dataset)))
     dataloader = DataLoader(
-        dataset,
+        train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
@@ -90,6 +104,14 @@ def train_phase2():
         lambda_uld=args.lambda_uld
     )
 
+    if args.phase2_ckpt and os.path.exists(args.phase2_ckpt):
+        print(f"  • Загрузка чекпоинта Фазы 2 для продолжения обучения: {args.phase2_ckpt}")
+        ckpt = torch.load(args.phase2_ckpt, map_location="cpu", weights_only=True)
+        for name in ["memory_probes", "query_proj", "perceiver", "cross_attn", "state_reinjection"]:
+            if name in ckpt and hasattr(model.hybrid, name):
+                getattr(model.hybrid, name).load_state_dict(ckpt[name], strict=False)
+        print(f"  ✓ Адаптеры Фазы 2 загружены (strict=False, шаг: {ckpt.get('step', '?')}, loss: {ckpt.get('loss', '?')})")
+
     # 3. Логгер TensorBoard
     log_dir = os.path.join("logs", "phase2")
     logger = TensorBoardLogger(
@@ -99,6 +121,7 @@ def train_phase2():
     )
 
     # 4. Коллбэки
+    diag_tok = AutoTokenizer.from_pretrained(args.rwkv_path, trust_remote_code=True)
     callbacks = [
         Phase2DetailedProgressBar(refresh_rate=1),
         Phase2AdapterCheckpointCallback(
@@ -108,6 +131,11 @@ def train_phase2():
         Phase2GateMonitorCallback(
             log_dir=os.path.join(log_dir, args.exp_name),
             report_every=50
+        ),
+        Phase2RichLoggerCallback(
+            tokenizer=diag_tok,
+            diag_every=100,
+            plot_every=250
         )
     ]
 

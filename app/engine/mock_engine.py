@@ -24,6 +24,7 @@ class MockHybridEngine(BaseEngine):
     def __init__(self):
         self.gate_multiplier = 0.10
         self.enable_knowledge_bank = True
+        self.enable_memory_bus = True
         self.knowledge_bank_device = "cpu"
         self.current_phase = "idle"
         self.session_states: Dict[str, Dict[str, Any]] = {}
@@ -41,6 +42,9 @@ class MockHybridEngine(BaseEngine):
 
     def set_knowledge_bank_state(self, enabled: bool) -> None:
         self.enable_knowledge_bank = enabled
+
+    def set_memory_bus_state(self, enabled: bool) -> None:
+        self.enable_memory_bus = enabled
 
     def set_device_placement(self, component: str, device: str) -> None:
         if component in ("knowledge_bank", "k2"):
@@ -61,6 +65,8 @@ class MockHybridEngine(BaseEngine):
             gate_multiplier=self.gate_multiplier,
             layer_gates=scaled_gates,
             active_knowledge_bank=self.enable_knowledge_bank,
+            active_memory_bus=self.enable_memory_bus,
+            memory_bus_loaded=True,
             knowledge_bank_device=self.knowledge_bank_device,
             current_phase=self.current_phase
         )
@@ -81,6 +87,7 @@ class MockHybridEngine(BaseEngine):
         p = params or GenerationParams()
         self.gate_multiplier = p.gate_multiplier
         self.enable_knowledge_bank = p.enable_knowledge_bank
+        self.enable_memory_bus = p.enable_memory_bus
         self.knowledge_bank_device = p.knowledge_bank_device
 
         # Извлечение последнего запроса пользователя

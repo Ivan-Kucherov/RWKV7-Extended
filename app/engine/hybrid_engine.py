@@ -27,18 +27,22 @@ class HybridProductionEngine(BaseEngine):
         self,
         rwkv_path: str = r"G:\models\RWKV7-G1k-1.5B-20260930",
         k2_path: str = r"G:\models\K2-Horizon-0.9B",
-        adapter_ckpt_path: str = "checkpoints/phase2/phase2_adapter_best.pt",
+        adapter_ckpt_path: str = "checkpoints/phase2/phase2_adapter_step_01553 v0.1.pt",
+        memory_ckpt_path: Optional[str] = None,
         lazy_load: bool = True
     ):
         self.rwkv_path = rwkv_path
         self.k2_path = k2_path
         self.adapter_ckpt_path = adapter_ckpt_path
+        self.memory_ckpt_path = memory_ckpt_path
         self.lazy_load = lazy_load
 
         self.device_rwkv = "cuda" if torch.cuda.is_available() else "cpu"
         self.device_k2 = "cpu"  # по умолчанию K2 оффлоадится на CPU для экономии VRAM
         self.gate_multiplier = 0.10
         self.enable_knowledge_bank = True
+        self.enable_memory_bus = True
+        self.memory_bus_loaded = False
         self.current_phase = "idle"
 
         self.model_loaded = False
@@ -48,6 +52,7 @@ class HybridProductionEngine(BaseEngine):
         self.rwkv_tok = None
         self.k2_tok = None
         self.session_states: Dict[str, Any] = {}
+        self.active_memory_session_id: Optional[str] = None
         self.states_dir = os.path.join("app_data", "states")
         os.makedirs(self.states_dir, exist_ok=True)
 
@@ -106,17 +111,33 @@ class HybridProductionEngine(BaseEngine):
             d_attn=512,
             k_tokens=8,
             n_probes=8,
-            rank=4
+            rank=4,
+            enable_memory_bus=True
         )
         self.hybrid.to(dtype=torch.bfloat16, device=self.device_rwkv)
 
-        # 5. Подгрузка адаптеров
+        # 5. Подгрузка адаптеров и шины памяти
         if os.path.exists(self.adapter_ckpt_path):
             print(f"  ✓ Загрузка адаптеров из: {self.adapter_ckpt_path}")
-            ckpt = torch.load(self.adapter_ckpt_path, map_location=self.device_rwkv)
+            ckpt = torch.load(self.adapter_ckpt_path, map_location=self.device_rwkv, weights_only=True)
             for k in ["memory_probes", "query_proj", "perceiver", "cross_attn", "state_reinjection"]:
                 if k in ckpt:
                     getattr(self.hybrid, k).load_state_dict(ckpt[k])
+            if "memory_bus" in ckpt and self.hybrid.memory_bus is not None:
+                self.hybrid.memory_bus.load_state_dict(ckpt["memory_bus"], strict=False)
+                self.memory_bus_loaded = True
+                print("  ✓ Веса memory_bus загружены из основного чекпоинта.")
+
+        if self.memory_ckpt_path and os.path.exists(self.memory_ckpt_path):
+            mem_ckpt = torch.load(self.memory_ckpt_path, map_location=self.device_rwkv, weights_only=True)
+            if "memory_bus" in mem_ckpt and self.hybrid.memory_bus is not None:
+                self.hybrid.memory_bus.load_state_dict(mem_ckpt["memory_bus"], strict=False)
+                self.memory_bus_loaded = True
+                print(f"  ✓ Веса memory_bus загружены из: {self.memory_ckpt_path}")
+
+        if not self.memory_bus_loaded:
+            self.enable_memory_bus = False
+            print("  ℹ Чекпоинт без весов memory_bus: шина памяти по умолчанию выключена.")
         self.base_alpha = self.hybrid.state_reinjection.alpha.detach().clone()
         self.hybrid.eval()
         self.model_loaded = True
@@ -131,6 +152,9 @@ class HybridProductionEngine(BaseEngine):
     def set_knowledge_bank_state(self, enabled: bool) -> None:
         self.enable_knowledge_bank = enabled
 
+    def set_memory_bus_state(self, enabled: bool) -> None:
+        self.enable_memory_bus = bool(enabled)
+
     def set_device_placement(self, component: str, device: str) -> None:
         if component in ("knowledge_bank", "k2"):
             if self.k2_model is not None and device != self.device_k2:
@@ -140,6 +164,10 @@ class HybridProductionEngine(BaseEngine):
     def reset_session_state(self, session_id: str) -> None:
         if session_id in self.session_states:
             del self.session_states[session_id]
+        if self.active_memory_session_id == session_id:
+            if self.hybrid is not None and self.hybrid.memory_bus is not None:
+                self.hybrid.memory_bus.reset_session()
+            self.active_memory_session_id = None
         state_path = os.path.join(self.states_dir, f"{session_id}.pt")
         if os.path.exists(state_path):
             try:
@@ -165,6 +193,8 @@ class HybridProductionEngine(BaseEngine):
             gate_multiplier=self.gate_multiplier,
             layer_gates=layer_gates,
             active_knowledge_bank=self.enable_knowledge_bank,
+            active_memory_bus=self.enable_memory_bus,
+            memory_bus_loaded=self.memory_bus_loaded,
             knowledge_bank_device=self.device_k2,
             current_phase=self.current_phase
         )
@@ -181,21 +211,44 @@ class HybridProductionEngine(BaseEngine):
         p = params or GenerationParams()
         self.set_gate_multiplier(p.gate_multiplier)
         self.set_knowledge_bank_state(p.enable_knowledge_bank)
+        if params is not None and hasattr(p, "enable_memory_bus"):
+            self.set_memory_bus_state(p.enable_memory_bus if self.memory_bus_loaded else False)
 
-        # Восстановление или создание состояния сессии (истинный рекуррентный режим O(1))
+        # Восстановление или создание состояния сессии (истинный рекуррентный режим O(1) + memory_bus)
         state_path = os.path.join(self.states_dir, f"{session_id}.pt") if session_id else None
         has_saved_state = False
+        loaded_mem_state = None
+        states = None
 
         if session_id and session_id in self.session_states:
-            states = self.session_states[session_id]
+            entry = self.session_states[session_id]
+            if isinstance(entry, dict) and "rwkv_states" in entry:
+                states = entry["rwkv_states"]
+                loaded_mem_state = entry.get("memory_state")
+            else:
+                states = entry
             has_saved_state = True
         elif state_path and os.path.exists(state_path):
             try:
-                states = torch.load(state_path, map_location=self.device_rwkv, weights_only=True)
-                self.session_states[session_id] = states
+                entry = torch.load(state_path, map_location=self.device_rwkv, weights_only=False)
+                if isinstance(entry, dict) and "rwkv_states" in entry:
+                    states = entry["rwkv_states"]
+                    loaded_mem_state = entry.get("memory_state")
+                else:
+                    states = entry
+                self.session_states[session_id] = {"rwkv_states": states, "memory_state": loaded_mem_state}
                 has_saved_state = True
             except Exception:
                 has_saved_state = False
+
+        # Изолируем шину памяти строго под текущую сессию
+        if self.hybrid.memory_bus is not None:
+            if has_saved_state and loaded_mem_state is not None:
+                if self.active_memory_session_id != session_id:
+                    self.hybrid.memory_bus.import_session_state(loaded_mem_state)
+            else:
+                self.hybrid.memory_bus.reset_session()
+            self.active_memory_session_id = session_id
 
         assistant_suffix = "Assistant: <think>" if p.enable_reasoning else "Assistant: <think></think"
 
@@ -225,15 +278,23 @@ class HybridProductionEngine(BaseEngine):
         try:
             # Прогон префикса через RWKV-7
             self.current_phase = "rwkv"
+            sym_hook = (
+                self.hybrid.memory_bus.apply_symbolic_step
+                if (self.enable_memory_bus and self.hybrid.memory_bus is not None)
+                else None
+            )
             with torch.no_grad():
-                logits, states, _, _, hiddens = self.rwkv_model(idx=input_tensor, states=states, return_layer_hiddens=True)
-                # Первичная реинжекция знаний на основе префикса
-                if self.enable_knowledge_bank:
+                logits, states, _, _, hiddens = self.rwkv_model(
+                    idx=input_tensor, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook
+                )
+                # Первичная реинжекция знаний / памяти на основе префикса
+                if self.enable_knowledge_bank or (self.enable_memory_bus and self.hybrid.memory_bus is not None):
                     self.current_phase = "knowledge_bank"
                     states, _ = self.hybrid.forward_chunk_knowledge(
                         current_states=states,
                         layer_hiddens=hiddens,
-                        disable_knowledge_bank=not self.enable_knowledge_bank
+                        disable_knowledge_bank=not self.enable_knowledge_bank,
+                        disable_memory_bus=not self.enable_memory_bus,
                     )
 
             self.current_phase = "rwkv"
@@ -284,24 +345,38 @@ class HybridProductionEngine(BaseEngine):
                 # Следующий шаг авторегрессии: подаем сгенерированный токен
                 with torch.no_grad():
                     next_in = torch.tensor([[cur_token]], device=self.device_rwkv, dtype=torch.long)
-                    logits, states, _, _, hiddens = self.rwkv_model(idx=next_in, states=states, return_layer_hiddens=True)
+                    sym_hook = (
+                        self.hybrid.memory_bus.apply_symbolic_step
+                        if (self.enable_memory_bus and self.hybrid.memory_bus is not None)
+                        else None
+                    )
+                    logits, states, _, _, hiddens = self.rwkv_model(
+                        idx=next_in, states=states, return_layer_hiddens=True, symbolic_contour=sym_hook
+                    )
 
-                    # Каждые 128 токенов — реинжекция знаний из K2-Horizon
-                    if self.enable_knowledge_bank and (step + 1) % 128 == 0:
+                    # Каждые 128 токенов — реинжекция знаний из K2-Horizon / шины памяти
+                    if (self.enable_knowledge_bank or (self.enable_memory_bus and self.hybrid.memory_bus is not None)) and (step + 1) % 128 == 0:
                         self.current_phase = "knowledge_bank"
                         states, _ = self.hybrid.forward_chunk_knowledge(
                             current_states=states,
                             layer_hiddens=hiddens,
-                            disable_knowledge_bank=not self.enable_knowledge_bank
+                            disable_knowledge_bank=not self.enable_knowledge_bank,
+                            disable_memory_bus=not self.enable_memory_bus,
                         )
                         chunk_idx += 1
                         self.current_phase = "rwkv"
         finally:
             self.current_phase = "idle"
             if session_id and states is not None:
-                self.session_states[session_id] = states
+                mem_snapshot = (
+                    self.hybrid.memory_bus.export_session_state()
+                    if self.hybrid.memory_bus is not None
+                    else None
+                )
+                payload = {"rwkv_states": states, "memory_state": mem_snapshot}
+                self.session_states[session_id] = payload
                 if state_path:
                     try:
-                        torch.save(states, state_path)
+                        torch.save(payload, state_path)
                     except Exception as e:
                         print(f"[HybridEngine] Не удалось сохранить state на диск: {e}")

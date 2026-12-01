@@ -32,6 +32,7 @@ class RWKVStudioApp {
     this.gateSlider = document.getElementById("gate-slider");
     this.gateVal = document.getElementById("gate-val");
     this.bankToggle = document.getElementById("bank-toggle");
+    this.memoryToggle = document.getElementById("memory-toggle");
     this.chunkHighlightToggle = document.getElementById("chunk-highlight-toggle");
     this.reasoningToggle = document.getElementById("reasoning-toggle");
     this.bankDeviceSelect = document.getElementById("bank-device-select");
@@ -132,6 +133,12 @@ class RWKVStudioApp {
     this.bankToggle.addEventListener("change", (e) => {
       this.updateConfig({ enable_knowledge_bank: e.target.checked });
     });
+
+    if (this.memoryToggle) {
+      this.memoryToggle.addEventListener("change", (e) => {
+        this.updateConfig({ enable_memory_bus: e.target.checked });
+      });
+    }
 
     if (this.chunkHighlightToggle) {
       this.chunkHighlightToggle.addEventListener("change", (e) => {
@@ -322,6 +329,9 @@ class RWKVStudioApp {
         if (session.params.enable_knowledge_bank !== undefined) {
           this.bankToggle.checked = session.params.enable_knowledge_bank;
         }
+        if (session.params.enable_memory_bus !== undefined && this.memoryToggle) {
+          this.memoryToggle.checked = session.params.enable_memory_bus;
+        }
         if (session.params.enable_reasoning !== undefined && this.reasoningToggle) {
           this.reasoningToggle.checked = session.params.enable_reasoning;
         }
@@ -469,6 +479,7 @@ class RWKVStudioApp {
         max_tokens: parseInt(this.maxTokensSlider.value),
         gate_multiplier: parseFloat(this.gateSlider.value),
         enable_knowledge_bank: this.bankToggle.checked,
+        enable_memory_bus: this.memoryToggle ? this.memoryToggle.checked : true,
         enable_reasoning: this.reasoningToggle ? this.reasoningToggle.checked : false,
         knowledge_bank_device: this.bankDeviceSelect.value
       }

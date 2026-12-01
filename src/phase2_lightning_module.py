@@ -79,6 +79,8 @@ class Phase2LightningModule(pl.LightningModule):
             self.k2_model.load_state_dict(weights, strict=False)
             del weights
         self.k2_model.to(dtype=torch.bfloat16)
+        if hasattr(self.k2_model, "model"):
+            self.k2_model.model.gradient_checkpointing = True
 
         # 2. Загрузка RWKV-7 (1.5B)
         print("[Phase2] Загрузка RWKV-7 (1.5B)...")
@@ -116,10 +118,10 @@ class Phase2LightningModule(pl.LightningModule):
                 self.hybrid.perceiver.load_state_dict(ckpt["perceiver"])
             print(f"  ✓ Адаптеры Фазы 1 успешно перенесены (Шаг: {ckpt.get('step')}, Loss: {ckpt.get('loss')})")
 
-        # 5. Скалярные вентили: строгий Zero-Init (alpha_l = 0)
+        # 5. Начальная инициализация скалярных вентилей сохраняется из LowRankStateReinjection (0.05)
         with torch.no_grad():
-            self.hybrid.state_reinjection.alpha.zero_()
-        print("  ✓ Скалярные вентили alpha_l инициализированы строгим нулем (Zero-Init).")
+            init_g = torch.tanh(self.hybrid.state_reinjection.alpha).mean().item()
+        print(f"  ✓ Начальное значение вентилей tanh(alpha_l) = {init_g:.4f}.")
 
         # Заморозка базовых моделей
         for p in self.k2_model.parameters():
@@ -147,7 +149,8 @@ class Phase2LightningModule(pl.LightningModule):
 
     def training_step(self, batch: Dict[str, Any], batch_idx: int) -> torch.Tensor:
         token_chunks = [c.to(self.device) for c in batch["token_chunks"]]
-        target_chunks = token_chunks  # авторегрессионные цели внутри чанка
+        # Каузальные цели со сдвигом +1 токен (предсказание следующего токена)
+        target_chunks = [c.to(self.device) for c in batch["target_chunks"]]
 
         # Прямой проход Truncated BPTT по окну
         logits_list, _, delta_states, curr_states = self.hybrid.forward_tbptt(
@@ -170,7 +173,7 @@ class Phase2LightningModule(pl.LightningModule):
             distill_loss = wasserstein_uld_loss(full_student_logits, teacher_probs)
             loss_total = loss_total + self.lambda_uld * distill_loss
 
-        # 3. Анализ скалярных вентилей tanh(alpha_l)
+        # 3. Анализ скалярных вентилей, состояния, логитов и энтропии
         with torch.no_grad():
             gates = torch.tanh(self.hybrid.state_reinjection.alpha).abs()
             mean_gate = gates.mean().item()
@@ -182,35 +185,141 @@ class Phase2LightningModule(pl.LightningModule):
             vram_alloc = torch.cuda.memory_allocated() / (1024 ** 3)
             ram_mb = psutil.Process().memory_info().rss / (1024 * 1024)
 
-        # Логирование в TensorBoard
-        self.log("loss/total", loss_total.item(), on_step=True, on_epoch=False, prog_bar=True)
+            # Top-1 точность, логиты, энтропия и норма состояния на последнем чанке
+            last_logits = logits_list[-1]
+            last_targets = target_chunks[-1]
+            valid_mask = last_targets != -100
+            if valid_mask.any():
+                preds = last_logits.argmax(dim=-1)
+                top1_acc = (preds[valid_mask] == last_targets[valid_mask]).float().mean().item() * 100.0
+            else:
+                top1_acc = 0.0
+
+            # Стабильность логитов и энтропия (на срезе для скорости)
+            sample_logits = last_logits[0, ::4, :].float()
+            logit_max = sample_logits.abs().max().item()
+            logit_std = sample_logits.std().item()
+            probs = F.softmax(sample_logits, dim=-1)
+            output_entropy = -(probs * torch.log(probs + 1e-8)).sum(dim=-1).mean().item()
+
+            # Средняя норма матрицы состояния S_l
+            state_norm = torch.stack([s.float().norm() for s in curr_states[-1]]).mean().item()
+            train_ppl = math.exp(min(ce_loss.item(), 20.0))
+
+            # Метрики арифметической реинжекции (если включён arith_module)
+            arith_metrics: Dict[str, float] = {}
+            if getattr(self.hybrid, "enable_arith_module", False) and getattr(self.hybrid, "arith_module", None) is not None:
+                reinj = self.hybrid.arith_module.reinjection
+                a_tanh = torch.tanh(reinj.alpha.detach().float())
+                a_abs = a_tanh.abs()
+                arith_metrics["05_arith/reinj_alpha_abs"] = float(a_abs.mean().item())
+                arith_metrics["05_arith/reinj_alpha_max"] = float(a_abs.max().item())
+                arith_metrics["05_arith/reinj_alpha_signed"] = float(a_tanh.mean().item())
+                if a_abs.numel() >= 24:
+                    arith_metrics["05_arith/reinj_alpha_early_0_7"] = float(a_abs[:8].mean().item())
+                    arith_metrics["05_arith/reinj_alpha_mid_8_15"] = float(a_abs[8:16].mean().item())
+                    arith_metrics["05_arith/reinj_alpha_late_16_23"] = float(a_abs[16:24].mean().item())
+                arith_metrics["05_arith/delta_s_norm"] = float(getattr(self.hybrid, "_last_arith_delta_norm", 0.0))
+                arith_metrics["05_arith/reinj_rel_delta"] = float(getattr(self.hybrid, "_last_arith_rel_delta", 0.0))
+                arith_metrics["05_arith/reinj_cos_sim_batch"] = float(getattr(self.hybrid, "_last_arith_cos_sim", 0.0))
+
+            # Сохраняем компактные данные для редкой текстовой/графической диагностики
+            diag_step = self.global_step + 1
+            if diag_step % 4 == 0 or self.global_step == 0:
+                per_tok_losses = [
+                    F.cross_entropy(
+                        lc[0].float(), tc[0], reduction="none", ignore_index=-100
+                    ).detach().cpu()
+                    for lc, tc in zip(logits_list, target_chunks)
+                ]
+                self._last_diag = {
+                    "tokens": torch.cat([c[0].detach().cpu() for c in token_chunks], dim=0),
+                    "targets": torch.cat([c[0].detach().cpu() for c in target_chunks], dim=0),
+                    "losses": torch.cat(per_tok_losses, dim=0),
+                    "last_logits_0": last_logits[0].detach().cpu(),
+                    "chunk_lens": [c.shape[1] for c in token_chunks],
+                }
+
+        # Логирование в TensorBoard по чётким группам 01..04
+        self.log("01_loss/train_total", loss_total.item(), on_step=True, on_epoch=False, prog_bar=True)
+        self.log("01_loss/train_ce", ce_loss.item(), on_step=True, on_epoch=False)
+        self.log("01_loss/train_ppl", train_ppl, on_step=True, on_epoch=False)
+        self.log("01_loss/norm_penalty", norm_loss.item(), on_step=True, on_epoch=False)
+        if "teacher_probs" in batch:
+            self.log("01_loss/distill_uld", distill_loss.item(), on_step=True, on_epoch=False)
+
+        self.log("02_stability/logit_max", logit_max, on_step=True, on_epoch=False)
+        self.log("02_stability/logit_std", logit_std, on_step=True, on_epoch=False)
+
+        self.log("03_hybrid_gates/mean_abs_tanh", mean_gate, on_step=True, on_epoch=False, prog_bar=True)
+        self.log("03_hybrid_gates/max_abs_tanh", max_gate, on_step=True, on_epoch=False)
+        self.log("03_hybrid_gates/early_layers_0_7", early_gate, on_step=True, on_epoch=False)
+        self.log("03_hybrid_gates/mid_layers_8_15", mid_gate, on_step=True, on_epoch=False)
+        self.log("03_hybrid_gates/deep_layers_16_23", deep_gate, on_step=True, on_epoch=False)
+        self.log("03_hybrid_gates/state_norm", state_norm, on_step=True, on_epoch=False)
+        self.log("03_hybrid_gates/output_entropy", output_entropy, on_step=True, on_epoch=False)
+
+        self.log("04_perf/vram_allocated_gb", vram_alloc, on_step=True, on_epoch=False)
+        self.log("04_perf/ram_mb", ram_mb, on_step=True, on_epoch=False)
+
+        for ak, av in arith_metrics.items():
+            self.log(ak, av, on_step=True, on_epoch=False)
+
+        # Совместимость с DetailedProgressBar и старыми ключами
+        self.log("loss/total", loss_total.item(), on_step=True, on_epoch=False)
         self.log("loss/cross_entropy", ce_loss.item(), on_step=True, on_epoch=False)
         self.log("loss/norm_penalty", norm_loss.item(), on_step=True, on_epoch=False)
-        if "teacher_probs" in batch:
-            self.log("loss/distill_uld", distill_loss.item(), on_step=True, on_epoch=False)
-
-        self.log("gates/mean_abs_tanh", mean_gate, on_step=True, on_epoch=False, prog_bar=True)
+        self.log("gates/mean_abs_tanh", mean_gate, on_step=True, on_epoch=False)
         self.log("gates/max_abs_tanh", max_gate, on_step=True, on_epoch=False)
-        self.log("gates/early_layers_0_7", early_gate, on_step=True, on_epoch=False)
-        self.log("gates/mid_layers_8_15", mid_gate, on_step=True, on_epoch=False)
-        self.log("gates/deep_layers_16_23", deep_gate, on_step=True, on_epoch=False)
-
-        self.log("system/vram_allocated_gb", vram_alloc, on_step=True, on_epoch=False)
-        self.log("system/ram_mb", ram_mb, on_step=True, on_epoch=False)
-
-        # Совместимость с DetailedProgressBar
         self.log("loss", loss_total.item(), on_step=True, on_epoch=False)
         self.log("ce", ce_loss.item(), on_step=True, on_epoch=False)
         self.log("gate", mean_gate, on_step=True, on_epoch=False, prog_bar=True)
+        self.log("top1", top1_acc, on_step=True, on_epoch=False, prog_bar=True)
 
         return loss_total
 
+    def on_before_optimizer_step(self, optimizer):
+        # Логируем норму градиентов до клиппинга (глобальную и по каждому из 5 адаптеров)
+        with torch.no_grad():
+            total_sq = 0.0
+            for block_name in ["memory_probes", "query_proj", "perceiver", "cross_attn", "state_reinjection", "arith_module"]:
+                mod = getattr(self.hybrid, block_name, None)
+                if mod is None:
+                    continue
+                bsq = 0.0
+                for p in mod.parameters():
+                    if p.grad is not None:
+                        bsq += p.grad.detach().float().pow(2).sum().item()
+                total_sq += bsq
+                self.log(f"02_stability/grad_norm_{block_name}", math.sqrt(bsq), on_step=True, on_epoch=False)
+            self.log("02_stability/grad_norm_global", math.sqrt(total_sq), on_step=True, on_epoch=False)
+
+            if len(optimizer.param_groups) >= 2:
+                self.log("04_perf/lr_matrix", optimizer.param_groups[0]["lr"], on_step=True, on_epoch=False)
+                self.log("04_perf/lr_scalar", optimizer.param_groups[1]["lr"], on_step=True, on_epoch=False)
+
+    def on_fit_start(self):
+        # Защита скалярных параметров от квантования bfloat16 (BFloat16 ULP Stall)
+        self.hybrid.state_reinjection.alpha.data = self.hybrid.state_reinjection.alpha.data.float()
+        self.hybrid.perceiver.scale_factor.data = self.hybrid.perceiver.scale_factor.data.float()
+
     def configure_optimizers(self):
+        scalar_params = []
+        matrix_params = []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.endswith("state_reinjection.alpha") or name.endswith("perceiver.scale_factor"):
+                scalar_params.append(p)
+            else:
+                matrix_params.append(p)
+
         return torch.optim.AdamW(
-            [p for p in self.parameters() if p.requires_grad],
-            lr=self.lr,
+            [
+                {"params": matrix_params, "lr": self.lr, "weight_decay": self.weight_decay},
+                {"params": scalar_params, "lr": self.lr * 10.0, "weight_decay": 0.0},
+            ],
             betas=(0.9, 0.98),
-            eps=1e-8,
-            weight_decay=self.weight_decay
+            eps=1e-8
         )
 
