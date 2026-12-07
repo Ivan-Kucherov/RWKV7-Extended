@@ -54,6 +54,7 @@
    - Подробная спецификация всех 5 адаптеров (~38.74M параметров), нормализации (`RMSNorm` + `L2`), гейтов в `fp32`
    - Оптимизации инференса (`T % 16 == 0`, `kv_state` в `float32`, CUDA Graph `77.20 tok/s`) и обучения (TBPTT, Gradient Checkpointing, сдвиг `+1`)
    - Сводка результатов бенчмарков `MathArena/aime_2026` и `Simple Test`
+   
    https://huggingface.co/XOPC/RWKV7-Extended-1.5B-v2.0
 
 ---
