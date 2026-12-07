@@ -1,3 +1,5 @@
+# src\phase3_verifier.py
+# phase3_verifier.py
 # =============================================================================
 # ГИБРИДНЫЙ ВЕРИФИКАТОР ФАЗЫ 3: REGEX / SYMPY + LLM-AS-A-JUDGE (K2-HORIZON 0.9B)
 # =============================================================================
@@ -55,41 +57,140 @@ ERNIE_REASONING_AUDIT_PROMPT = (
 )
 
 
-def detect_degeneration_and_loop(text: str) -> Tuple[bool, str]:
+STEP_ERROR_LOC_PROMPT = (
+    "You are a strict mathematical process-supervision judge.\n"
+    "You are given a Problem, a Reference Solution, and a Student Solution split into numbered steps [S1]..[SN].\n"
+    "Find the 1-based index of the FIRST step where the student makes a mathematical, logical, coding, or tool-reading error.\n"
+    "Rules:\n"
+    "- Ignore valid alternative solution methods that differ from the reference but are mathematically sound.\n"
+    "- If a step has a wrong formula, arithmetic/sign mistake, buggy code, misreads <tool_response>, or hallucinates a wrong result, report that step index.\n"
+    "- If ALL steps and the final answer are mathematically valid, return 0.\n"
+    "Output ONLY a single JSON object with no extra text: {{\"first_error_step\": <int>, \"reason\": \"<short reason>\"}}\n\n"
+    "Problem:\n{question_text}\n\n"
+    "Reference Solution:\n{reference_solution}\n\n"
+    "Student Solution Steps (1..{n_steps}):\n{numbered_steps}\n\n"
+    "JSON:"
+)
+
+
+def split_reasoning_into_steps(text: str, max_steps: int = 12) -> List[str]:
+    """Разбивает рассуждение на логические шаги (не разрывая блоки <tool_call> и <tool_response>)."""
+    s = (text or "").replace("\r\n", "\n").strip()
+    if not s:
+        return []
+    # Защищаем переводы строк внутри XML-блоков тулов
+    protected: List[str] = []
+
+    def _mask_xml(m: re.Match) -> str:
+        protected.append(m.group(0))
+        return f"__XML_BLK_{len(protected) - 1}__"
+
+    s_masked = re.sub(
+        r"<tool_(?:call|response)[^>]*>.*?</tool_(?:call|response)>",
+        _mask_xml,
+        s,
+        flags=re.DOTALL,
+    )
+    raw_parts = [p.strip() for p in re.split(r"\n\s*\n+", s_masked) if p.strip()]
+    if len(raw_parts) <= 1:
+        raw_parts = [p.strip() for p in s_masked.splitlines() if p.strip()]
+
+    steps: List[str] = []
+    for p in raw_parts:
+        for idx, blk in enumerate(protected):
+            p = p.replace(f"__XML_BLK_{idx}__", blk)
+        steps.append(p)
+
+    # Сливаем лишние короткие хвостовые шаги, если шагов больше max_steps
+    while len(steps) > max_steps:
+        steps[-2] = steps[-2] + "\n" + steps[-1]
+        steps.pop()
+    return steps
+
+
+def format_numbered_steps(steps: List[str]) -> str:
+    return "\n\n".join(f"[S{i + 1}] {st}" for i, st in enumerate(steps))
+
+
+def parse_step_error_json(txt: str, n_steps: int) -> Optional[int]:
+    """Извлекает 1-based индекс первого ошибочного шага (0 = ошибок нет) из ответа судьи."""
+    raw = (txt or "").strip()
+    if not raw:
+        return None
+    # 1. Пробуем распарсить JSON-объект (в том числе внутри ```json ... ```)
+    for m in re.finditer(r"\{[^{}]*\"first_error_step\"[^{}]*\}", raw, flags=re.DOTALL):
+        try:
+            obj = json.loads(m.group(0))
+            val = int(obj["first_error_step"])
+            if 0 <= val <= n_steps:
+                return val
+        except Exception:
+            pass
+    # 2. Резервный regex по ключу или тегу
+    m2 = re.findall(r"(?:first_error_step|FIRST_ERROR_STEP)\s*[\"']?\s*[:=]\s*(\d+)", raw)
+    if m2:
+        val = int(m2[-1])
+        if 0 <= val <= n_steps:
+            return val
+    return None
+
+
+def detect_degeneration_and_loop(text: str, prompt_text: str = "") -> Tuple[bool, str]:
     """
-    Детектор зацикливания (включая счётные циклы вроде 460e^27, 470e^28)
-    и символьного бреда в конце <think>.
+    Детектор зацикливания, CJK-глитчей, ролевой спутанности и символьного бреда.
     """
     if not text:
         return False, ""
 
-    # 1. Число-нормализованный детектор 4-грамм по всему тексту
-    norm = re.sub(r"\d+", "#", text)
-    toks = re.findall(r"[a-zA-Zа-яА-Я_#+\-*/^.=()]+", norm)
-    if len(toks) >= 45:
-        ng4 = [tuple(toks[j : j + 4]) for j in range(len(toks) - 3)]
-        if len(set(ng4)) / max(1, len(ng4)) < 0.35:
-            return True, "norm_loop"
+    # 0a. CJK / редкие символы-глитчи, отсутствующие в промпте
+    cjk_pat = r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u2700-\u27bf]"
+    prompt_cjk = set(re.findall(cjk_pat, prompt_text or ""))
+    new_cjk = [ch for ch in re.findall(cjk_pat, text) if ch not in prompt_cjk]
+    if len(new_cjk) >= 2:
+        return True, "cjk_glitch"
 
-    # 2. Детектор бреда в конце рассуждений (слипшиеся/многозначные степени или отсутствие нормальных слов)
+    # 0b. Ролевая спутанность внутри <think> (генерация диалога с User:/Assistant:)
+    _tp0 = text.split("</think>", 1)[0] if "</think>" in text else text
+    if re.search(r"(?:^|\n)\s*(?:User|Assistant|Вопрошен)\s*:|</user>", _tp0, flags=re.IGNORECASE):
+        return True, "role_confusion"
+
+    # 1a. Точный (без схлопывания цифр) детектор повторов 8-грамм по всему тексту
+    raw_toks = re.findall(r"[a-zA-Zа-яА-Я0-9_+\-*/^.=()]+", text)
+    if len(raw_toks) >= 80:
+        ng8_raw = [tuple(raw_toks[j : j + 8]) for j in range(len(raw_toks) - 7)]
+        if len(set(ng8_raw)) / max(1, len(ng8_raw)) < 0.30:
+            return True, "raw_loop"
+
+    # 1b. Счётные циклы (460e^27, 470e^28...) ловим только в хвосте по 8-граммам + частоте
     think_part = text.split("</think>", 1)[0] if "</think>" in text else text
+    norm_tail = re.sub(r"\d+", "#", think_part[-1200:])
+    ntoks = re.findall(r"[a-zA-Zа-яА-Я_#+\-*/^.=()]+", norm_tail)
+    if len(ntoks) >= 70:
+        ng8_n = [tuple(ntoks[j : j + 8]) for j in range(len(ntoks) - 7)]
+        if len(set(ng8_n)) / max(1, len(ng8_n)) < 0.25:
+            counts = {}
+            for g in ng8_n:
+                counts[g] = counts.get(g, 0) + 1
+            if max(counts.values()) >= 6:
+                return True, "norm_tail_loop"
+
+    # 2. Детектор бреда в конце рассуждений (не триггерится на чистых вычислениях с дробями)
     tail = think_part[-400:]
     words = re.findall(r"[a-zA-Zа-яА-Я]{3,}", tail)
-    # Многозначные показатели (вроде 460e^27, x^28) — почти всегда счётный бред
     gib_high_exp = re.findall(r"(?:\d+[a-zA-Z]\^\d{2,}|[a-zA-Z]\^\d{2,})", tail)
     if len(gib_high_exp) >= 10:
         return True, "gibberish_tail"
-    # Обычные степени (без линейных 5b, 3j) считаем бредом только при нехватке связного текста или экстремальной плотности
     gib_tokens = re.findall(r"(?:\d+[a-zA-Z]\^\d+|[a-zA-Z]\^\d+)", tail)
-    if (len(gib_tokens) >= 12 and len(words) < 8) or len(gib_tokens) >= 24:
+    if (len(gib_tokens) >= 16 and len(words) < 6) or len(gib_tokens) >= 30:
         return True, "gibberish_tail"
-    if len(tail) >= 160 and len(words) < 4:
+    has_math_ops = bool(re.search(r"[=+\-*/]", tail) and re.search(r"\d", tail))
+    if len(tail) >= 240 and len(words) < 3 and not has_math_ops:
         return True, "no_words_tail"
 
     return False, ""
 
 
-def extract_answer_and_format_reward(completion_text: str) -> Tuple[str, float, float, float]:
+def extract_answer_and_format_reward(completion_text: str, prompt_text: str = "") -> Tuple[str, float, float, float]:
     """
     Разбирает ответ кандидата в современном reasoning-формате:
       <think>\n...\n</think>\nФинальный ответ (предпочтительно с \\boxed{...})
@@ -108,8 +209,8 @@ def extract_answer_and_format_reward(completion_text: str) -> Tuple[str, float, 
     if text.count("</think>") > 1 or text.count("<think>") > 0:
         return "", -0.4, 0.0, 0.0
 
-    # Проверка циклов и бреда
-    is_loop, _ = detect_degeneration_and_loop(text)
+    # Проверка циклов, CJK-глитчей и бреда
+    is_loop, _ = detect_degeneration_and_loop(text, prompt_text=prompt_text)
     if is_loop:
         return "", -0.5, 0.0, 0.0
 
@@ -120,22 +221,27 @@ def extract_answer_and_format_reward(completion_text: str) -> Tuple[str, float, 
         if len(think_body) >= 40:
             think_ok = 0.1
     else:
-        after_think = text.strip()
-        # Незакрытый </think> — штраф -0.2, но ответ всё равно пытаемся извлечь из fallback
+        # Без </think> ответ извлекается ТОЛЬКО при наличии явного \boxed{...}
+        # (исключает ложные acc=1.0 от случайного числа в обрыве 1024-токенового мусора)
         boxed_fb = _extract_boxed(text)
         pred_fb = boxed_fb[-1].strip() if boxed_fb else ""
-        if not pred_fb:
-            lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-            pred_fb = lines[-1] if lines else ""
         return pred_fb, -0.2, 0.0, 0.0
 
     pred_answer = ""
     boxed_think = _extract_boxed(think_body)
     boxed = _extract_boxed(after_think)
-    if len(boxed_think) > 3 or len(boxed) > 1:
+    # Обрезанный незакрытый \boxed{ в финальной части -> штраф -0.4
+    if after_think.count("\\boxed{") > len(boxed):
+        return "", -0.4, 0.0, 0.0
+    if len(boxed_think) > 4 or len(boxed) > 3:
         return (boxed[-1].strip() if boxed else ""), -0.3, 0.0, 0.0
     if boxed:
-        pred_answer = boxed[-1].strip()
+        uniq_b = []
+        for b_v in boxed:
+            b_s = b_v.strip()
+            if b_s and b_s not in uniq_b:
+                uniq_b.append(b_s)
+        pred_answer = ", ".join(uniq_b) if len(uniq_b) > 1 else (uniq_b[-1] if uniq_b else "")
     else:
         ans_matches = re.findall(r"<answer>(.*?)</answer>", after_think, flags=re.DOTALL | re.IGNORECASE)
         if ans_matches:
@@ -145,7 +251,11 @@ def extract_answer_and_format_reward(completion_text: str) -> Tuple[str, float, 
             pred_answer = lines[-1] if lines else ""
             pred_answer = re.sub(r"^(?:Answer|Ответ|Итого|Result)\s*:\s*", "", pred_answer, flags=re.IGNORECASE).strip()
 
-    if pred_answer and 1 <= len(after_think) <= 450 and "User:" not in after_think:
+    # Пустой \boxed{} или пустой финальный ответ никогда не получает положительный fmt_reward
+    if not pred_answer:
+        return "", -0.2, 0.0, 0.0
+
+    if 1 <= len(after_think) <= 450 and "User:" not in after_think:
         answer_ok = 0.1
 
     fmt_reward = think_ok + answer_ok
@@ -184,18 +294,30 @@ def _normalize_math_str(s: str) -> str:
     boxed = _extract_boxed(s)
     if boxed and s.startswith("\\boxed{"):
         s = boxed[-1].strip()
-    s = s.replace("$", "").replace("\\(", "").replace("\\)", "").replace("−", "-")
+    s = s.replace("\\$", "").replace("$", "").replace("€", "").replace("£", "").replace("₽", "").replace("¥", "")
+    s = s.replace("\\(", "").replace("\\)", "").replace("−", "-")
+    s = re.sub(r"\\(?:quad|qquad|[,!;: ])", " ", s)
     s = s.replace("\\left", "").replace("\\right", "").replace("\\cdot", "*").replace("\\times", "*")
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
-    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
-    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    for _ in range(3):
+    s = re.sub(r"\\infty\b|∞|\binfinity\b", "oo", s, flags=re.IGNORECASE)
+    s = re.sub(r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ\b|\\degrees?\b|°", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\\(?:text|mathrm|operatorname)\{([^}]*)\}", r"\1", s)
+    # Убираем пробелы ДО парсинга \frac (чинит '-\frac{1} { 4027}')
+    s = re.sub(r"\s+", "", s)
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    for _ in range(4):
         s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
-    for _ in range(3):
+    for _ in range(4):
         s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\frac(\d)(\d)", r"(\1)/(\2)", s)
     s = s.replace("\\pi", "pi")
     s = s.replace("^", "**")
-    s = re.sub(r"\s+", "", s)
+    if s.startswith("+") and len(s) > 1 and s[1] != "-":
+        s = s[1:]
+    if s.endswith(".") and len(s) > 1 and s[-2].isdigit():
+        s = s[:-1]
+    # Разделяем цифру и переменную (3j -> 3*j), не трогая научную нотацию 1e-5 / 1e+5
+    s = re.sub(r"(?<=\d)([a-zA-Z])(?![+-]\d)", r"*\1", s)
     return s
 
 
@@ -216,7 +338,107 @@ def _try_parse_number(s: str) -> Optional[float]:
         return None
 
 
-def check_deterministic(pred_answer: str, exact_target: Optional[str]) -> Optional[bool]:
+_BOOL_TRUE = {"true", "yes", "да", "верно", "истина", "правильно"}
+_BOOL_FALSE = {"false", "no", "нет", "неверно", "ложь", "неправильно"}
+
+
+def _normalize_bool(s: str) -> Optional[bool]:
+    clean = re.sub(r"^[\s\(\[\{\$\\text]+|[\s\)\]\}\$\.,!:;]+$", "", str(s).strip()).lower()
+    clean = re.sub(r"^\\text\{([^}]*)\}$", r"\1", clean).strip().lower()
+    if clean in _BOOL_TRUE:
+        return True
+    if clean in _BOOL_FALSE:
+        return False
+    return None
+
+
+def _extract_mc_options(question_text: str) -> Dict[str, str]:
+    """Извлекает словарь вариантов ответа {'A': '1/21', 'B': '1/14', ...} из текста задачи."""
+    if not question_text:
+        return {}
+    opts: Dict[str, str] = {}
+    pat = re.compile(r"(?:^|\n|\s)(?:\(([A-H])\)|([A-H])[\)\.])\s*([^\n]+)")
+    for m in pat.finditer(question_text):
+        letter = (m.group(1) or m.group(2)).upper()
+        val = m.group(3).strip()
+        val = re.split(r"\s{2,}(?=\([A-H]\)|[A-H][\)\.])", val)[0].strip()
+        if val and letter not in opts:
+            opts[letter] = val
+    return opts if len(opts) >= 2 else {}
+
+
+def _extract_option_letter(s: str) -> Optional[str]:
+    """Извлекает букву варианта ответа (A..H), если ответ задан как буква или '(B)'."""
+    raw = str(s).strip()
+    raw = re.sub(r"^(?:Option|Choice|Answer|Ответ|Вариант)\s*[:\-]?\s*", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"^\\text\{([^}]*)\}$", r"\1", raw).strip()
+    m = re.fullmatch(r"[\(\[\$]*([A-Ha-h])[\)\]\$\.]*", raw)
+    if m:
+        return m.group(1).upper()
+    return None
+
+
+def _check_single_deterministic(pred_answer: str, exact_target: str, mc_options: Optional[Dict[str, str]] = None) -> Optional[bool]:
+    if not exact_target or not pred_answer:
+        return None
+
+    # 1. Булева эквивалентность: true == yes == да, false == no == нет
+    bp = _normalize_bool(pred_answer)
+    bg = _normalize_bool(exact_target)
+    if bp is not None and bg is not None:
+        return bp == bg
+
+    # 2. Варианты ответа (A..H): буква <-> буква и буква <-> значение варианта из вопроса
+    lp = _extract_option_letter(pred_answer)
+    lg = _extract_option_letter(exact_target)
+    if lp is not None and lg is not None:
+        return lp == lg
+    if mc_options:
+        # Ответ вида '(B) 1/14' -> пробуем вытащить ведущую букву
+        if lp is None:
+            m_pref = re.match(r"^(?:Option\s+)?[\(\[]([A-Ha-h])[\)\]]\s*(.+)$", str(pred_answer).strip(), flags=re.IGNORECASE)
+            if m_pref:
+                lp = m_pref.group(1).upper()
+        if lp is not None and lp in mc_options:
+            if lg is not None:
+                return lp == lg
+            sub = _check_single_deterministic(mc_options[lp], exact_target, mc_options=None)
+            if sub is not None:
+                return sub
+        if lg is not None and lg in mc_options and lp is None:
+            sub = _check_single_deterministic(pred_answer, mc_options[lg], mc_options=None)
+            if sub is not None:
+                return sub
+
+    return _check_math_core(pred_answer, exact_target)
+
+
+def check_deterministic(pred_answer: str, exact_target: Optional[str], question_text: str = "") -> Optional[bool]:
+    """
+    Быстрая детерминированная проверка с поддержкой true=yes/false=no,
+    вариантов ответа (A..H) и многокомпонентных ответов (через запятую).
+    """
+    if not exact_target or not pred_answer:
+        return None
+    mc_opts = _extract_mc_options(question_text)
+    direct = _check_single_deterministic(pred_answer, exact_target, mc_options=mc_opts)
+    if direct is not None:
+        return direct
+
+    # Многокомпонентные ответы (напр. '0.4, 23' vs '2/5, 23')
+    if ("," in exact_target or ";" in exact_target) and ("," in pred_answer or ";" in pred_answer):
+        p_parts = [x.strip() for x in re.split(r"[,;]", pred_answer) if x.strip()]
+        g_parts = [x.strip() for x in re.split(r"[,;]", exact_target) if x.strip()]
+        if len(p_parts) == len(g_parts) and 2 <= len(g_parts) <= 4:
+            res_parts = [_check_single_deterministic(pp, gp, mc_options=mc_opts) for pp, gp in zip(p_parts, g_parts)]
+            if all(r is True for r in res_parts):
+                return True
+            if any(r is False for r in res_parts):
+                return False
+    return None
+
+
+def _check_math_core(pred_answer: str, exact_target: str) -> Optional[bool]:
     """
     Быстрая детерминированная проверка:
       - True: точное совпадение (строковое, числовое |diff| < 1e-4, или символьное через SymPy)
@@ -225,28 +447,39 @@ def check_deterministic(pred_answer: str, exact_target: Optional[str]) -> Option
     """
     if not exact_target or not pred_answer:
         return None
+    if str(exact_target).strip().lower() in ("none", "nan", "null"):
+        return None
 
-    norm_p = _normalize_math_str(pred_answer)
+    # Если в эталоне нет '=', а модель написала 'x = -3' или 'c=10' -> берём правую часть
+    p_cand = pred_answer.rsplit("=", 1)[-1].strip() if ("=" not in exact_target and "=" in pred_answer) else pred_answer
+    if not p_cand:
+        p_cand = pred_answer
+
+    norm_p = _normalize_math_str(p_cand)
     norm_g = _normalize_math_str(exact_target)
     if not norm_p or not norm_g:
         return None
     if norm_p.lower() == norm_g.lower():
         return True
 
-    num_p = _try_parse_number(pred_answer)
+    num_p = _try_parse_number(p_cand)
     num_g = _try_parse_number(exact_target)
     if num_p is not None and num_g is not None:
         return abs(num_p - num_g) < 1e-4
 
-    # Если эталон — чистое число, а в ответе после числа остались единицы измерения (напр. 10000 kgs)
+    # Если эталон — чистое число, а в ответе остались единицы (напр. 375\ \text{nanograms}, 640 долларов)
     if num_g is not None and num_p is None:
+        raw_p = re.sub(r"\\(?:quad|qquad|[,!;: ])", " ", str(p_cand))
+        raw_p = re.sub(r"\\(?:text|mathrm|operatorname)\{([^}]*)\}", r"\1", raw_p)
+        raw_p = raw_p.replace("\\$", "").replace("$", "").replace("−", "-").strip()
+        raw_p = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", raw_p)
         m_unit = re.fullmatch(
-            r"[\(\[$€£]*([+-]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)[\)\]]*(?:[a-zA-Zа-яА-Я°%]+(?:/[a-zA-Zа-яА-Я]+)?)?",
-            norm_p,
+            r"[\(\[$€£]*([+-]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)[\)\]]*\s*([a-zA-Zа-яА-ЯёЁ°%][a-zA-Zа-яА-ЯёЁ°%\s\./\-]*)",
+            raw_p,
         )
         if m_unit:
-            tail_unit = norm_p[m_unit.end(1) :].lower().strip(")]}")
-            if tail_unit not in {"pi", "e", "i"}:
+            tail_unit = m_unit.group(2).strip().lower()
+            if tail_unit not in {"pi", "e", "i", "x", "y", "z", "n", "k", "t", "a", "b", "c"}:
                 try:
                     val_str = m_unit.group(1)
                     num_p_unit = float(Fraction(val_str)) if "/" in val_str else float(val_str)
@@ -254,17 +487,59 @@ def check_deterministic(pred_answer: str, exact_target: Optional[str]) -> Option
                 except Exception:
                     pass
 
-    if HAS_SYMPY and len(norm_p) <= 80 and len(norm_g) <= 80:
+    if HAS_SYMPY and len(norm_p) <= 100 and len(norm_g) <= 100:
         try:
-            expr_p = parse_expr(norm_p, transformations=_SYMPY_TRANSFORMS)
-            expr_g = parse_expr(norm_g, transformations=_SYMPY_TRANSFORMS)
+            sym_locals = {
+                ch: sp.Symbol(ch)
+                for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            }
+            sym_locals["pi"] = sp.pi
+            sym_locals["sqrt"] = sp.sqrt
+            sym_locals["oo"] = sp.oo
+            sym_locals["inf"] = sp.oo
+            expr_p = parse_expr(norm_p, local_dict=sym_locals, transformations=_SYMPY_TRANSFORMS)
+            expr_g = parse_expr(norm_g, local_dict=sym_locals, transformations=_SYMPY_TRANSFORMS)
             diff = sp.simplify(expr_p - expr_g)
             if diff == 0:
                 return True
+            if diff.is_number or getattr(diff, "free_symbols", None):
+                return False
         except Exception:
             pass
 
     return None
+
+
+_EXACT_STR_NEG_RE = re.compile(r"\b(?:not|no|never|neither|instead|rather)\b|n't\b", flags=re.IGNORECASE)
+_EXACT_STR_WRAP_RE = re.compile(
+    r"^(?:(?:answer|ответ|location|the answer is|final answer)\s*[:\-]?\s*)*"
+    r"(?:(?:[a-z]+\s+)?(?:is|was|are|were|went|moved|travelled|traveled)\s+)?"
+    r"(?:(?:in|at|to|into|on|from)\s+)?(?:(?:the|a|an)\s+)?",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_exact_entity(s: str) -> str:
+    s = str(s).strip().strip("\"'`.,!?;:()[]")
+    s = _EXACT_STR_WRAP_RE.sub("", s).strip().strip("\"'`.,!?;:()[]")
+    return re.sub(r"\s+", " ", s).lower()
+
+
+def _grade_exact_str(first_line: str, exact_target: str) -> bool:
+    tgt_raw = str(exact_target or "").strip()
+    if not tgt_raw or not first_line:
+        return False
+    boxed = _extract_boxed(first_line)
+    cand = boxed[-1].strip() if boxed else first_line.strip()
+    if _EXACT_STR_NEG_RE.search(cand) and not _EXACT_STR_NEG_RE.search(tgt_raw):
+        return False
+    if "," in tgt_raw:
+        t_items = [_clean_exact_entity(x) for x in re.split(r"[,;]|\band\b", tgt_raw, flags=re.IGNORECASE) if x.strip()]
+        p_items = [_clean_exact_entity(x) for x in re.split(r"[,;/]|\b(?:and|or)\b", cand, flags=re.IGNORECASE) if x.strip()]
+        return len(p_items) == len(t_items) and set(p_items) == set(t_items)
+    if re.search(r"[,;/]|\b(?:and|or)\b", cand, flags=re.IGNORECASE):
+        return False
+    return _clean_exact_entity(cand) == _clean_exact_entity(tgt_raw)
 
 
 def _load_dotenv_if_needed(env_path: str = ".env"):
@@ -304,35 +579,32 @@ class K2JudgeVerifier:
         openrouter_api_key: Optional[str] = None,
         openrouter_models: Optional[List[str]] = None,
         paid_fallback_models: Optional[List[str]] = None,
-        gemma_audit_rate: float = 0.05,
+        gemma_audit_rate: float = 0.0,
         k2_low_conf_thresh: float = 0.70,
-        k2_prob: float = 0.25,
-        api_explore_prob: float = 0.30,
+        k2_prob: float = 0.0,
+        api_explore_prob: float = 0.25,
         api_timeout: float = 10.0,
-        ernie_reasoning_audit_rate: float = 0.15,
+        ernie_reasoning_audit_rate: float = 0.0,
         ernie_model: str = "baidu/ernie-5.5-flash-preview:free",
     ):
         _load_dotenv_if_needed()
         self.k2_model = k2_model
         self.k2_tokenizer = k2_tokenizer
         self.device = device
-        self.gemma_api_key = gemma_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        self.gemma_api_key = ""
         self.gemma_model = gemma_model if gemma_model.startswith("models/") else f"models/{gemma_model}"
         self.openrouter_api_key = openrouter_api_key or os.environ.get("OPENROUTER_API_KEY") or ""
         self.openrouter_models = list(
             openrouter_models
             or [
-                "baidu/ernie-5.5-flash-preview:free",
-                "google/gemma-4-31b-it:free",
-                "nvidia/nemotron-3.5-lightning:free",
+                "upstage/solar-mini-4-5",
             ]
         )
-        # Платный резерв вызывается только в последнюю очередь при низкой уверенности K2 на неанглийском тексте
+        # Быстрый платный резерв (p50=1.04s, F1=100%), вызывается только если все :free модели недоступны
         self.paid_fallback_models = list(
             paid_fallback_models
             or [
                 "upstage/solar-mini-4-5",
-                "qwen/qwen3.7-flash",
             ]
         )
         self.gemma_audit_rate = max(0.0, float(gemma_audit_rate))
@@ -354,6 +626,7 @@ class K2JudgeVerifier:
                 self._free_api_pool.append(("gemma", "models/gemma-4-26b-a4b-it"))
 
         self._stats_lock = threading.Lock()
+        self._api_err_logged: int = 0
         self._api_stats: Dict[Tuple[str, str], Dict[str, float]] = {
             k: {"ema_sec": 4.0, "samples": 0.0, "fail_streak": 0.0, "cooldown_until": 0.0}
             for k in self._free_api_pool
@@ -373,14 +646,21 @@ class K2JudgeVerifier:
     @staticmethod
     def _parse_yes_no(txt: str) -> Optional[float]:
         u = (txt or "").upper()
+        if not u.strip():
+            return None
         if "PARTIAL" in u:
             return 0.5
-        has_yes = "YES" in u
-        has_no = "NO" in u
-        if has_yes and (not has_no or u.find("YES") < u.find("NO")):
+        m = re.findall(r"VERDICT\s*:\s*(YES|NO)\b", u)
+        if m:
+            return 1.0 if m[-1] == "YES" else 0.0
+        has_yes = bool(re.search(r"\bYES\b", u))
+        has_no = bool(re.search(r"\bNO\b", u))
+        if has_yes and not has_no:
             return 1.0
-        if has_no:
+        if has_no and not has_yes:
             return 0.0
+        if has_yes and has_no:
+            return 1.0 if u.rfind("YES") > u.rfind("NO") else 0.0
         return None
 
     def _call_single_openrouter(
@@ -414,9 +694,12 @@ class K2JudgeVerifier:
             txt = msg.get("content", "") or ""
             verdict = self._parse_yes_no(txt)
             if verdict is None and msg.get("reasoning"):
-                verdict = self._parse_yes_no(msg["reasoning"])
+                verdict = self._parse_yes_no(msg["reasoning"][-300:])
             return verdict
-        except Exception:
+        except Exception as api_e:
+            if getattr(self, "_api_err_logged", 0) < 5:
+                self._api_err_logged = getattr(self, "_api_err_logged", 0) + 1
+                print(f"  [Warn JudgeAPI] OpenRouter {model_name}: {type(api_e).__name__}: {api_e}", flush=True)
             return None
 
     def _call_single_gemma(
@@ -454,7 +737,7 @@ class K2JudgeVerifier:
             st = self._api_stats.get(key)
             if not st or st.get("samples", 0.0) < 1.0:
                 return self.api_timeout
-            return max(3.0, min(self.api_timeout * 1.5, st["ema_sec"] * 1.30))
+            return max(2.5, min(self.api_timeout * 1.4, st["ema_sec"] * 1.30))
 
     def _record_api_outcome(self, key: Tuple[str, str], ok: bool, elapsed: float):
         now = time.monotonic()
@@ -597,6 +880,8 @@ class K2JudgeVerifier:
         """Батчевый прогон K2-Horizon (greedy, max_new_tokens=12) с расчётом уверенности по логитам."""
         if not items:
             return [], [], []
+        if self.k2_model is None or self.k2_tokenizer is None:
+            return [0.0] * len(items), [True] * len(items), [0.0] * len(items)
 
         prompts = [
             JUDGE_PROMPT_TEMPLATE.format(
@@ -674,6 +959,9 @@ class K2JudgeVerifier:
         max_len_hits: Optional[List[float]] = None,
         min_thought_tokens: int = 70,
         judge_non_numeric_exact: bool = False,
+        tool_stats: Optional[List[Dict[str, int]]] = None,
+        tool_error_penalty: float = 0.10,
+        max_tool_penalty: float = 0.30,
     ) -> Dict[str, Any]:
         """
         Оценивает группу из G ответов. Возвращает списки total_rewards, acc_rewards, fmt_rewards, judge_calls, yes_hits.
@@ -691,31 +979,56 @@ class K2JudgeVerifier:
         judge_items: List[Dict[str, str]] = []
         unique_judge_map: Dict[str, int] = {}
 
+        if exact_target is not None and str(exact_target).strip().lower() in ("", "none", "nan", "null"):
+            exact_target = None
         q_lower = question_text.strip().lower()
         for i, comp in enumerate(completions):
             tok_len_i = gen_lens[i] if (gen_lens is not None and i < len(gen_lens)) else max(1, len(comp) // 4)
             hit_max_i = bool(max_len_hits is not None and i < len(max_len_hits) and max_len_hits[i] >= 1.0)
-            pred_ans, fmt_r, t_ok, a_ok = extract_answer_and_format_reward(comp)
-            # Обрыв на лимите токенов без зацикливания ("честный поиск"): 0.00 вместо жёсткого штрафа
-            if hit_max_i and fmt_r == -0.2:
-                fmt_r = 0.0
+            if eval_mode == "exact_str" and exact_target is not None:
+                is_loop_s, _ = detect_degeneration_and_loop(comp)
+                clean_s = comp.split("</think>", 1)[-1].strip() if "</think>" in comp else comp.strip()
+                first_line = clean_s.splitlines()[0].strip() if clean_s else ""
+                pred_answers[i] = first_line[:120]
+                if is_loop_s:
+                    fmt_rewards[i] = -0.5
+                    format_ok_flags[i] = 0.0
+                    acc_rewards[i] = 0.0
+                else:
+                    fmt_rewards[i] = 0.0
+                    format_ok_flags[i] = 1.0 if first_line else 0.0
+                    acc_rewards[i] = 1.0 if _grade_exact_str(first_line, exact_target) else 0.0
+                math_exact_vals.append(acc_rewards[i])
+                continue
+
+            pred_ans, fmt_r, t_ok, a_ok = extract_answer_and_format_reward(comp, prompt_text=question_text)
+            has_think_close = ("</think>" in comp)
+            has_explicit_box = bool(_extract_boxed(comp))
+            # Смягчаем штраф -0.2 -> -0.05 при обрыве только если модель успела вывести \boxed{}
+            if hit_max_i and fmt_r == -0.2 and has_explicit_box:
+                fmt_r = -0.05
             fmt_rewards[i] = fmt_r
             format_ok_flags[i] = 1.0 if (t_ok > 0.0 and a_ok > 0.0) else 0.0
             pred_answers[i] = pred_ans
 
-            # Защита от Reward Hacking / циклов / повторов </think>: пустой ответ, цикл или копипаст вопроса -> 0 без судьи
-            if fmt_r <= -0.35 or not pred_ans or (len(pred_ans) > 15 and pred_ans.lower() in q_lower):
+            # Запрет ложных единиц при обрыве без </think> и без явного \boxed{...}, циклах и глитчах
+            if (
+                fmt_r <= -0.35
+                or not pred_ans
+                or ((not has_think_close) and (not has_explicit_box))
+                or (len(pred_ans) > 15 and pred_ans.lower() in q_lower)
+            ):
                 acc_rewards[i] = 0.0
                 if exact_target is not None:
                     math_exact_vals.append(0.0)
                 continue
 
-            det = check_deterministic(pred_ans, exact_target)
+            det = check_deterministic(pred_ans, exact_target, question_text=question_text)
             if det is True:
                 acc_rewards[i] = 1.0
                 math_exact_vals.append(1.0)
                 continue
-            if det is False and eval_mode == "exact":
+            if det is False:
                 acc_rewards[i] = 0.0
                 math_exact_vals.append(0.0)
                 continue
@@ -751,12 +1064,14 @@ class K2JudgeVerifier:
 
         judge_yes = 0
         judge_fails = 0
+        unverified_count = 0
         ext_calls = 0
         k2_calls = 0
         if judge_items:
             n_j = len(judge_items)
             has_ext = bool(self._free_api_pool)
-            use_k2_first = (not has_ext) or (random.random() < self.k2_prob)
+            has_k2 = (self.k2_model is not None and self.k2_tokenizer is not None)
+            use_k2_first = has_k2 and ((not has_ext) or (random.random() < self.k2_prob))
             final_verdicts: List[float] = [0.0] * n_j
 
             if use_k2_first:
@@ -803,7 +1118,7 @@ class K2JudgeVerifier:
                             it["question_text"],
                             it["reference_text"],
                             it["pred_answer"],
-                            False,
+                            True,
                         )
                         for it in judge_items
                     ]
@@ -814,8 +1129,12 @@ class K2JudgeVerifier:
                     if r is not None:
                         final_verdicts[k] = r
 
-                # Fallback на локальный K2 только для элементов, где бесплатные API не ответили
-                if miss_indices:
+                # Если все API недоступны и K2 отключена — помечаем батч как judge_unverified!
+                if miss_indices and (not has_k2):
+                    judge_fails += len(miss_indices)
+                    unverified_count += len(miss_indices)
+                # Fallback на локальный K2 только если K2 загружена
+                if miss_indices and has_k2:
                     k2_calls += len(miss_indices)
                     miss_items = [judge_items[k] for k in miss_indices]
                     m_verdicts, m_fails, m_confs = self._judge_batch_k2(miss_items)
@@ -879,8 +1198,28 @@ class K2JudgeVerifier:
                 fmt_rewards[i] = 0.0
                 format_ok_flags[i] = 0.0
 
+        tool_penalties = [0.0] * G
+        if tool_stats is not None:
+            for i in range(min(G, len(tool_stats))):
+                pen = 0.0
+                n_err = int(tool_stats[i].get("errors", 0))
+                if n_err > 0 and tool_error_penalty > 0.0:
+                    pen += min(float(max_tool_penalty), float(tool_error_penalty) * n_err)
+                # Штраф за галлюцинацию <tool_response> самой моделью
+                if int(tool_stats[i].get("protocol_errors", 0)) > 0:
+                    pen += 0.40
+                # Штраф за незакрытый тег <tool_call>
+                comp_i = completions[i] or ""
+                if comp_i.count("<tool_call") != comp_i.count("</tool_call>"):
+                    pen += 0.15
+                if pen > 0.0:
+                    tool_penalties[i] = -pen
+                    fmt_rewards[i] += tool_penalties[i]
+
         total_rewards = [fmt_rewards[i] + acc_rewards[i] for i in range(G)]
         return {
+            "judge_unverified": (unverified_count > 0),
+            "tool_penalties": tool_penalties,
             "total_rewards": total_rewards,
             "acc_rewards": acc_rewards,
             "fmt_rewards": fmt_rewards,
@@ -895,11 +1234,60 @@ class K2JudgeVerifier:
             "ext_calls": ext_calls,
         }
 
+    def localize_first_error_step(
+        self,
+        question_text: str,
+        reference_solution: str,
+        student_steps: List[str],
+        model_override: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Optional[int]:
+        """Reference-Guided Diff: возвращает 1-based индекс первого ошибочного шага (0 = всё верно, None = сбой)."""
+        if not student_steps or not self.openrouter_api_key:
+            return None
+        prompt = STEP_ERROR_LOC_PROMPT.format(
+            question_text=question_text[:900],
+            reference_solution=reference_solution[:1800],
+            n_steps=len(student_steps),
+            numbered_steps=format_numbered_steps(student_steps)[:2400],
+        )
+        models = [model_override] if model_override else [m for p, m in self._select_free_judge_order() if p == "openrouter"]
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {self.openrouter_api_key}", "Content-Type": "application/json"}
+        for mdl in models:
+            key = ("openrouter", mdl)
+            req_t = float(timeout) if timeout is not None else max(6.0, self._get_adaptive_timeout(key) * 1.5)
+            payload = json.dumps({
+                "model": mdl,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": 512,
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            t0 = time.perf_counter()
+            try:
+                with urllib.request.urlopen(req, timeout=req_t) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                dt = time.perf_counter() - t0
+                choices = data.get("choices", [])
+                msg = (choices[0].get("message", {}) or {}) if choices else {}
+                step_idx = parse_step_error_json(msg.get("content", "") or "", len(student_steps))
+                if step_idx is None and msg.get("reasoning"):
+                    step_idx = parse_step_error_json(msg["reasoning"][-400:], len(student_steps))
+                self._record_api_outcome(key, ok=(step_idx is not None), elapsed=dt)
+                if step_idx is not None:
+                    return step_idx
+            except Exception:
+                self._record_api_outcome(key, ok=False, elapsed=time.perf_counter() - t0)
+        return None
+
     def measure_judge_false_positive(self, exact_samples: List[Dict[str, str]]) -> float:
         """
         Контроль галлюцинаций судьи: прогоняет K2-Judge на примерах, где детерминированная проверка
         заведомо дала False (неправильный численный ответ), и возвращает долю ложных 'YES'.
         """
+        if self.k2_model is None or self.k2_tokenizer is None:
+            return 0.0
         wrong_items = [
             it for it in exact_samples
             if it.get("exact_target") and check_deterministic(it["pred_answer"], it["exact_target"]) is False

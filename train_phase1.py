@@ -1,3 +1,4 @@
+# train_phase1.py
 # =============================================================================
 # ФАЗА 1 НА PYTORCH LIGHTNING: ПРОГРЕВ СОФТ-ПРОМПТА S -> E (10.33M ПАРАМЕТРОВ)
 # Полное разделение на модули:
@@ -14,6 +15,7 @@ os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 
 import argparse
 import torch
+torch.set_float32_matmul_precision('high')
 from torch.utils.data import DataLoader
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -62,8 +64,15 @@ def train_phase1_lightning(
     warm_start: bool = True,
     use_binary_cache: bool = False,
     no_cache: bool = False,
-    output_dir: str = "checkpoints/phase1",
-    log_dir: str = "logs/phase1"
+    output_dir: str = "checkpoints/phase1_v2",
+    log_dir: str = "logs/phase1_v2",
+    use_ukb_v2: bool = True,
+    k_soft: int = 16,
+    sane_a: float = 3.0,
+    shuffle_weight: float = 0.5,
+    shuffle_margin: float = 0.15,
+    shuffle_every: int = 2,
+    rwkv_lora_ckpt: Optional[str] = None,
 ):
     # Определение названия эксперимента и изолированной папки для логов
     exp_name = resolve_experiment_name(base_dir=log_dir, user_exp_name=exp_name)
@@ -107,12 +116,21 @@ def train_phase1_lightning(
         )
 
     # 2. Lightning модуль с проверкой чекпоинта для теплого старта
-    warm_start_path = os.path.join(output_dir, "phase1_adapter_best.pt") if warm_start else None
+    last_p = os.path.join(output_dir, "phase1_adapter_last.pt")
+    best_p = os.path.join(output_dir, "phase1_adapter_best.pt")
+    warm_start_path = (last_p if os.path.exists(last_p) else best_p) if warm_start else None
     module = Phase1LightningModule(
         k2_path=k2_path,
         rwkv_path=rwkv_path,
         lr=lr,
-        warm_start_path=warm_start_path
+        warm_start_path=warm_start_path,
+        use_ukb_v2=use_ukb_v2,
+        k_soft=k_soft,
+        sane_a=sane_a,
+        shuffle_weight=shuffle_weight,
+        shuffle_margin=shuffle_margin,
+        shuffle_every=shuffle_every,
+        rwkv_lora_ckpt=rwkv_lora_ckpt,
     )
 
     # 3. TensorBoard Logger: создает папку logs/phase1/<exp_name>/ для раздельного анализа
@@ -125,7 +143,9 @@ def train_phase1_lightning(
     # 4. Callbacks: чекпоинты адаптеров (20 МБ) + качественная генерация с Top-5 вероятностями + кастомный Progress Bar
     checkpoint_callback = Phase1AdapterCheckpointCallback(
         save_dir=output_dir,
-        save_every=save_every
+        save_every=save_every,
+        save_interval_sec=1800.0,
+        top_k=3,
     )
     gen_callback = QualitativeGenerationCallback(
         eval_every=eval_gen_every,
@@ -144,12 +164,12 @@ def train_phase1_lightning(
         enable_checkpointing=False,  # Отключаем стандартный громоздкий дампер весов
         logger=tb_logger,
         callbacks=[checkpoint_callback, gen_callback, progress_bar],
-        log_every_n_steps=5
+        log_every_n_steps=1
     )
 
     print(f"\n[Trainer] Старт Lightning обучения!")
     print(f"[TensorBoard] Команда для запуска дашборда:")
-    print(f'  tensorboard --logdir logs\\phase1 --host "0.0.0.0" --port 6007')
+    print(f'  tensorboard --logdir {log_dir} --host "0.0.0.0" --port 6007')
     print(f"[Эксперимент] {exp_name} -> {exp_log_dir}\n")
     trainer.fit(module, train_dataloaders=dataloader)
 
@@ -167,6 +187,15 @@ if __name__ == "__main__":
     parser.add_argument("--no_warm_start", action="store_true", help="Не загружать phase1_adapter_best.pt")
     parser.add_argument("--use_binary_cache", action="store_true", help="Использовать фиксированный бинарный кэш 100k")
     parser.add_argument("--no_cache", action="store_true", help="Принудительный потоковый режим Parquet Streaming без кэша")
+    parser.add_argument("--legacy_v1", action="store_true", help="Откат на старую Фазу 1 v1.0 (8 софт-токенов без UKB)")
+    parser.add_argument("--k_soft", type=int, default=16, help="Число латентных софт-токенов для K2-Horizon")
+    parser.add_argument("--sane_a", type=float, default=3.0, help="Коэффициент порога SANE (tau = a * sqrt(64))")
+    parser.add_argument("--shuffle_weight", type=float, default=0.8, help="Вес Shuffle-Contrastive Margin Loss")
+    parser.add_argument("--shuffle_margin", type=float, default=0.60, help="Целевой отрыв CE от перемешанного софт-промпта")
+    parser.add_argument("--shuffle_every", type=int, default=2, help="Частота расчёта Shuffle-Contrastive Loss (в микробатчах)")
+    parser.add_argument("--rwkv_lora_ckpt", type=str, default=None, help="Опциональный чекпоинт RWKV/LoRA для согласования распределения S_l")
+    parser.add_argument("--output_dir", type=str, default="checkpoints/phase1_v2")
+    parser.add_argument("--log_dir", type=str, default="logs/phase1_v2")
     args = parser.parse_args()
 
     train_phase1_lightning(
@@ -180,5 +209,14 @@ if __name__ == "__main__":
         parquet_pattern=args.parquet_pattern,
         warm_start=not args.no_warm_start,
         use_binary_cache=args.use_binary_cache,
-        no_cache=args.no_cache
+        no_cache=args.no_cache,
+        output_dir=args.output_dir,
+        log_dir=args.log_dir,
+        use_ukb_v2=(not args.legacy_v1),
+        k_soft=args.k_soft,
+        sane_a=args.sane_a,
+        shuffle_weight=args.shuffle_weight,
+        shuffle_margin=args.shuffle_margin,
+        shuffle_every=args.shuffle_every,
+        rwkv_lora_ckpt=args.rwkv_lora_ckpt,
     )

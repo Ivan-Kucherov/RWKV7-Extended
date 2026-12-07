@@ -1,3 +1,5 @@
+# tests\compare_states.py
+# compare_states.py
 # -*- coding: utf-8 -*-
 import sys
 import os

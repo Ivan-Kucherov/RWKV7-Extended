@@ -1,0 +1,177 @@
+[
+  {
+    "id": 1,
+    "category": "1_arithmetic",
+    "title": "Степени и умножение",
+    "answer": 140,
+    "problem": "Compute the exact value of $3^4 - 2^5 + 7 \\cdot 13$."
+  },
+  {
+    "id": 2,
+    "category": "1_arithmetic",
+    "title": "Логарифмы со скобками",
+    "answer": 8,
+    "problem": "Compute the exact value of $\\log_3(81 - 54) + \\log_2(32)$."
+  },
+  {
+    "id": 3,
+    "category": "1_arithmetic",
+    "title": "Дроби и общий знаменатель",
+    "answer": 27,
+    "problem": "Compute the exact value of $\\left(\\frac{3}{4} + \\frac{5}{6}\\right) \\cdot 24 - 11$."
+  },
+  {
+    "id": 4,
+    "category": "1_arithmetic",
+    "title": "Остаток степени",
+    "answer": 7,
+    "problem": "Find the remainder when $7^5$ is divided by $10$."
+  },
+  {
+    "id": 5,
+    "category": "1_arithmetic",
+    "title": "Корни и порядок действий",
+    "answer": 24,
+    "problem": "Compute the exact value of $\\sqrt{144} + \\sqrt[3]{125} \\cdot 4 - 2^3$."
+  },
+  {
+    "id": 6,
+    "category": "2_algebra",
+    "title": "Линейное уравнение со скобками",
+    "answer": 10,
+    "problem": "Solve for $x$: $3(2x - 5) - 2(x + 4) = 17$."
+  },
+  {
+    "id": 7,
+    "category": "2_algebra",
+    "title": "Система двух уравнений",
+    "answer": 9,
+    "problem": "Solve the system $2x + 3y = 23$ and $5x - 2y = 10$. What is $x + y$?"
+  },
+  {
+    "id": 8,
+    "category": "2_algebra",
+    "title": "Сумма квадратов корней",
+    "answer": 65,
+    "problem": "Let $r_1$ and $r_2$ be the two roots of $x^2 - 11x + 28 = 0$. Compute $r_1^2 + r_2^2$."
+  },
+  {
+    "id": 9,
+    "category": "2_algebra",
+    "title": "Сумма арифметической прогрессии",
+    "answer": 348,
+    "problem": "Find the sum of the first 12 terms of an arithmetic sequence with first term $a_1 = 7$ and common difference $d = 4$."
+  },
+  {
+    "id": 10,
+    "category": "2_algebra",
+    "title": "Член геометрической прогрессии",
+    "answer": 96,
+    "problem": "A geometric sequence has first term $a_1 = 3$ and common ratio $r = 2$. What is the 6th term of the sequence?"
+  },
+  {
+    "id": 11,
+    "category": "3_word_gsm",
+    "title": "Средняя скорость на двух участках",
+    "answer": 66,
+    "problem": "A train travels 180 km at a constant speed of 60 km/h and then travels 150 km at a constant speed of 75 km/h. What is the train's average speed in km/h for the entire trip?"
+  },
+  {
+    "id": 12,
+    "category": "3_word_gsm",
+    "title": "Последовательные проценты",
+    "answer": 99,
+    "problem": "A jacket originally costs $120. During a sale, its price is reduced by 25%, and then a 10% sales tax is added to the discounted price. What is the final price in dollars?"
+  },
+  {
+    "id": 13,
+    "category": "3_word_gsm",
+    "title": "Совместная работа труб",
+    "answer": 4,
+    "problem": "Pipe A can fill a water tank in 6 hours, and Pipe B can fill the same tank in 12 hours. How many hours will it take to fill the tank if both pipes are opened together?"
+  },
+  {
+    "id": 14,
+    "category": "3_word_gsm",
+    "title": "Покупка со скидкой",
+    "answer": 50,
+    "problem": "A student buys 8 pens at $3 each and 5 notebooks at $7 each, and uses a $9 discount coupon on the total purchase. How many dollars does the student pay?"
+  },
+  {
+    "id": 15,
+    "category": "3_word_gsm",
+    "title": "Пропорция в классе",
+    "answer": 16,
+    "problem": "In a school club of 64 students, the ratio of boys to girls is 3 : 5. How many more girls than boys are in the club?"
+  },
+  {
+    "id": 16,
+    "category": "4_comb_nt",
+    "title": "Количество делителей",
+    "answer": 12,
+    "problem": "How many positive integer divisors does $72$ have?"
+  },
+  {
+    "id": 17,
+    "category": "4_comb_nt",
+    "title": "Трёхзначные числа без повторений",
+    "answer": 60,
+    "problem": "How many 3-digit positive integers can be formed using digits from the set {1, 2, 3, 4, 5} if no digit may be repeated?"
+  },
+  {
+    "id": 18,
+    "category": "4_comb_nt",
+    "title": "НОД и НОК",
+    "answer": 78,
+    "problem": "Compute $\\gcd(84, 126) + \\operatorname{lcm}(12, 18)$."
+  },
+  {
+    "id": 19,
+    "category": "4_comb_nt",
+    "title": "Сумма двузначных кратных 11",
+    "answer": 495,
+    "problem": "Find the sum of all two-digit positive integers that are divisible by 11."
+  },
+  {
+    "id": 20,
+    "category": "4_comb_nt",
+    "title": "Периметр и площадь треугольника",
+    "answer": 90,
+    "problem": "A right triangle has legs of lengths 9 and 12. Find the sum of its perimeter and its area."
+  },
+  {
+    "id": 21,
+    "category": "5_amc_logic",
+    "title": "Движение со смещением старта",
+    "answer": 6,
+    "problem": "Alice starts walking from home to school at a constant speed of 3 miles per hour. One hour later, Bob starts running from home to school along the same path at a constant speed of 6 miles per hour. They both arrive at school at the exact same time. How many miles is it from home to school?"
+  },
+  {
+    "id": 22,
+    "category": "5_amc_logic",
+    "title": "Делители числа со степенью",
+    "answer": 16,
+    "problem": "How many positive integer divisors of 30^3 are odd?"
+  },
+  {
+    "id": 23,
+    "category": "5_amc_logic",
+    "title": "Палиндромы с ограничением",
+    "answer": 5,
+    "problem": "How many 3-digit positive integer palindromes have no zero digits and a sum of digits equal to 11? (A palindrome is a number that reads the same forwards and backwards, such as 121.)"
+  },
+  {
+    "id": 24,
+    "category": "5_amc_logic",
+    "title": "Алгебраическое разложение и перебор",
+    "answer": 10,
+    "problem": "How many integers n between 1 and 20 inclusive can be written in the form a + b + ab for some distinct positive integers a and b?"
+  },
+  {
+    "id": 25,
+    "category": "5_amc_logic",
+    "title": "Арифметические прогрессии",
+    "answer": 276,
+    "problem": "Consider all infinite arithmetic sequences of integers with first term 4 and positive integer common difference d that contain both 16 and 28 as terms. Find the sum of the 10th terms of all such sequences."
+  }
+]

@@ -1,3 +1,5 @@
+# tests\test_cli_commands.py
+# test_cli_commands.py
 # -*- coding: utf-8 -*-
 """
 Интеграционный тест интерактивного терминала CLI.

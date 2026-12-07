@@ -1,3 +1,5 @@
+# tests\test_official_rwkv7.py
+# test_official_rwkv7.py
 # -*- coding: utf-8 -*-
 import sys
 import os

@@ -1,3 +1,4 @@
+# main.py
 import os
 # Настройка рабочих и временных путей на диске
 os.makedirs("H:/temp", exist_ok=True)

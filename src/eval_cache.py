@@ -1,3 +1,5 @@
+# src\eval_cache.py
+# eval_cache.py
 # =============================================================================
 # КЭШИРОВАНИЕ ВЕРОЯТНОСТЕЙ И АНАЛИЗ ГЕНЕРАЦИИ ТОКЕНОВ (TOP-K)
 # =============================================================================
@@ -99,7 +101,15 @@ class ProbabilityEvaluatorAndCache:
                     })
 
                 if temperature > 0.05:
-                    next_tok = torch.multinomial(probs, num_samples=1)
+                    sorted_p, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+                    cum_p = torch.cumsum(sorted_p, dim=-1)
+                    mask = cum_p > 0.90
+                    mask[:, 1:] = mask[:, :-1].clone()
+                    mask[:, 0] = False
+                    filtered = sorted_p.masked_fill(mask, 0.0)
+                    filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    pick = torch.multinomial(filtered, num_samples=1)
+                    next_tok = sorted_idx.gather(-1, pick)
                 else:
                     next_tok = torch.argmax(next_logits, dim=-1, keepdim=True)
 

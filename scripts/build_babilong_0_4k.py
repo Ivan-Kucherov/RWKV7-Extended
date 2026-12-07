@@ -1,3 +1,5 @@
+# scripts\build_babilong_0_4k.py
+# build_babilong_0_4k.py
 # =============================================================================
 # Быстрая сборка корпуса babilong_0_4k (qa1, qa2, qa3, qa5, qa7, qa8; 0k-4k)
 # Полностью идентична build_babilong_episode из prepare_phase2_5_manifest.py

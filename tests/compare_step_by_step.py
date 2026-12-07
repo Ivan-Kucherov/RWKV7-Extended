@@ -1,3 +1,5 @@
+# tests\compare_step_by_step.py
+# compare_step_by_step.py
 # -*- coding: utf-8 -*-
 import sys
 import os

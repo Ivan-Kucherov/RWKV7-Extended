@@ -1,3 +1,5 @@
+# tests\compare_implementations.py
+# compare_implementations.py
 # -*- coding: utf-8 -*-
 import sys
 import os

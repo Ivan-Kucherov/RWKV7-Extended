@@ -1,3 +1,4 @@
+# model.py
 import math
 import os
 import random
@@ -31,6 +32,68 @@ def _resolve_kernel_source(path: str) -> str:
 # Кэш статуса компиляции ядер
 _loaded_kernels = {}  # {kernel_name: status (True/False)}
 _cuda_kernels = {}    # {head_size: {'loaded': bool, 'op': class}}
+_fast_infer_state = {'loaded': False, 'ok': False}
+_t1_fused_state = {'loaded': False, 'ok': False}
+
+
+def load_rwkv7_t1_fused_cuda(verbose: bool = False) -> bool:
+    """JIT-компилирует и загружает быстрые T=1 CUDA-ядра rwkv7_t1_fused."""
+    if _t1_fused_state['loaded']:
+        return _t1_fused_state['ok']
+    _t1_fused_state['loaded'] = True
+    if not torch.cuda.is_available():
+        return False
+    cu_path = _resolve_kernel_source("rwkv7_t1_fused.cu")
+    cpp_path = _resolve_kernel_source("rwkv7_t1_fused.cpp")
+    if not (os.path.exists(cu_path) and os.path.exists(cpp_path)):
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability()
+        arch_flag = f"-arch=sm_{major}{minor}"
+        c_flags, cuda_flags = get_compiler_flags([arch_flag])
+        load(
+            name="rwkv7_t1_fused_lib",
+            sources=[cpp_path, cu_path],
+            is_python_module=False,
+            verbose=verbose,
+            extra_cflags=c_flags,
+            extra_cuda_cflags=cuda_flags,
+        )
+        _t1_fused_state['ok'] = hasattr(torch.ops, "rwkv7_t1_fused")
+    except Exception as e:
+        warnings.warn(f"[RWKV7 T1Fused] Ошибка JIT-компиляции rwkv7_t1_fused: {e}. Fallback на базовые ядра.")
+        _t1_fused_state['ok'] = False
+    return _t1_fused_state['ok']
+
+
+def load_rwkv7_fast_infer_cuda(verbose: bool = False) -> bool:
+    """JIT-компилирует и загружает быстрое инференс-ядро rwkv7_fast_infer (bf16 I/O + fp32 state + sampling)."""
+    if _fast_infer_state['loaded']:
+        return _fast_infer_state['ok']
+    _fast_infer_state['loaded'] = True
+    if not torch.cuda.is_available():
+        return False
+    cu_path = _resolve_kernel_source("rwkv7_fast_infer.cu")
+    cpp_path = _resolve_kernel_source("rwkv7_fast_infer.cpp")
+    if not (os.path.exists(cu_path) and os.path.exists(cpp_path)):
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability()
+        arch_flag = f"-arch=sm_{major}{minor}"
+        c_flags, cuda_flags = get_compiler_flags([arch_flag, f"-D_N_={HEAD_SIZE}"])
+        load(
+            name="rwkv7_fast_infer_lib",
+            sources=[cpp_path, cu_path],
+            is_python_module=False,
+            verbose=verbose,
+            extra_cflags=c_flags,
+            extra_cuda_cflags=cuda_flags,
+        )
+        _fast_infer_state['ok'] = hasattr(torch.ops, "rwkv7_fast_infer")
+    except Exception as e:
+        warnings.warn(f"[RWKV7 FastInfer] Ошибка JIT-компиляции rwkv7_fast_infer: {e}. Fallback на PyTorch.")
+        _fast_infer_state['ok'] = False
+    return _fast_infer_state['ok']
 
 def get_compiler_flags(extra_cuda_defines=None):
     if extra_cuda_defines is None:
@@ -518,12 +581,41 @@ def _load_rwkv7_cuda_for_head_size(head_size: int, verbose: bool = True):
 
 
 @torch._dynamo.disable
-def rwkv7_op(r, w, k, v, a, b, state=None, head_size=None, force_jit: bool = False):
+def rwkv7_op(r, w, k, v, a, b, state=None, head_size=None, force_jit: bool = False, inplace_state: bool = False):
     B, T, C = r.shape
     if head_size is None:
         head_size = HEAD_SIZE
     H = C // head_size
     N = head_size
+
+    # Ультра-быстрый путь инференса (без градиентов): BF16 I/O + FP32 state, работает для любых T >= 1 и B >= 1
+    if (
+        (not r.requires_grad)
+        and (not torch.is_grad_enabled())
+        and r.is_cuda
+        and N == 64
+        and (not force_jit)
+        and load_rwkv7_fast_infer_cuda(verbose=False)
+    ):
+        orig_dtype = r.dtype
+        r_bf = r.to(dtype=torch.bfloat16).contiguous()
+        w_bf = w.to(dtype=torch.bfloat16).contiguous()
+        k_bf = k.to(dtype=torch.bfloat16).contiguous()
+        v_bf = v.to(dtype=torch.bfloat16).contiguous()
+        a_bf = a.to(dtype=torch.bfloat16).contiguous()
+        b_bf = b.to(dtype=torch.bfloat16).contiguous()
+        if state is None:
+            st_f32 = torch.zeros((B, H, 64, 64), dtype=torch.float32, device=r.device)
+        elif inplace_state and state.dtype == torch.float32 and state.is_contiguous():
+            st_f32 = state
+        else:
+            st_f32 = state.to(dtype=torch.float32, device=r.device).clone().contiguous()
+        y_bf = torch.empty((B, T, C), dtype=torch.bfloat16, device=r.device)
+        if T == 1 and load_rwkv7_t1_fused_cuda(verbose=False):
+            torch.ops.rwkv7_t1_fused.wkv7_infer_t1_fast(st_f32, r_bf, w_bf, k_bf, v_bf, a_bf, b_bf, y_bf)
+        else:
+            torch.ops.rwkv7_fast_infer.forward(st_f32, r_bf, w_bf, k_bf, v_bf, a_bf, b_bf, y_bf)
+        return y_bf.to(dtype=orig_dtype), st_f32
 
     cuda_op = _load_rwkv7_cuda_for_head_size(head_size, verbose=False)
     # Плиточное CUDA-ядро Ampere имеет размер тайла CHUNK_LEN=16.
@@ -580,9 +672,12 @@ def rwkv7_pytorch_forward(
     if T == 1:
         w_sig = torch.sigmoid(w_acc[:, 0])
         decay = torch.exp(W_SCALE * w_sig).unsqueeze(-2)  # [B, H, 1, N]
-        vk = v_acc[:, 0].unsqueeze(-1) * k_acc[:, 0].unsqueeze(-2)
-        ab = a_acc[:, 0].unsqueeze(-1) * b_acc[:, 0].unsqueeze(-2)
-        current_state = current_state * decay + torch.matmul(current_state, ab) + vk
+        sa = torch.matmul(current_state, a_acc[:, 0].unsqueeze(-1))  # [B, H, N, 1]
+        current_state = (
+            current_state * decay
+            + sa * b_acc[:, 0].unsqueeze(-2)
+            + v_acc[:, 0].unsqueeze(-1) * k_acc[:, 0].unsqueeze(-2)
+        )
         out_t = torch.matmul(current_state, r_acc[:, 0].unsqueeze(-1)).squeeze(-1)
         return out_t.unsqueeze(1).to(orig_dtype), current_state
 
@@ -649,7 +744,7 @@ class RWKV7aTimeMix(nn.Module):
         self.output = nn.Linear(C, C, bias=False)
         self.ln_x = nn.GroupNorm(H, C, eps=64e-5)
 
-    def forward(self, x, v_first, state=None):
+    def forward(self, x, v_first, state=None, ds_msh=None, calm_cue=None):
         B, T, C = x.shape
         H, N = self.n_head, self.head_size
         
@@ -660,15 +755,29 @@ class RWKV7aTimeMix(nn.Module):
             last_x = state['shift']
             init_att = state['att']
             
-        # 1. Временной сдвиг: при T==1 быстрый поэлементный сдвиг без cat и лишнего ядра
+        # 1. Временной сдвиг: при T==1 fused CUDA-ядро (1 лаунч вместо 13)
         if T == 1 and state is not None:
-            xx = last_x - x
-            xr = x + xx * self.x_r
-            xw = x + xx * self.x_w
-            xk = x + xx * self.x_k
-            xv = x + xx * self.x_v
-            xa = x + xx * self.x_a
-            xg = x + xx * self.x_g
+            if (
+                not torch.is_grad_enabled()
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and last_x.dtype == torch.bfloat16
+                and self.x_r.dtype == torch.bfloat16
+                and load_rwkv7_t1_fused_cuda(verbose=False)
+            ):
+                xr, xw, xk, xv, xa, xg = torch.ops.rwkv7_t1_fused.tmix_shift_mix6_t1(
+                    x.contiguous(), last_x.contiguous(),
+                    self.x_r.view(-1), self.x_w.view(-1), self.x_k.view(-1),
+                    self.x_v.view(-1), self.x_a.view(-1), self.x_g.view(-1),
+                )
+            else:
+                xx = last_x - x
+                xr = x + xx * self.x_r
+                xw = x + xx * self.x_w
+                xk = x + xx * self.x_k
+                xv = x + xx * self.x_v
+                xa = x + xx * self.x_a
+                xg = x + xx * self.x_g
         else:
             x_ext = torch.cat([last_x, x], dim=1)
             xr, xw, xk, xv, xa, xg = RWKV7_TMIX_MIX6_BF16_V5_CUDA(
@@ -678,6 +787,8 @@ class RWKV7aTimeMix(nn.Module):
         
         r = self.receptance(xr)
         w = self.w0 + torch.tanh(xw @ self.w1) @ self.w2
+        if ds_msh is not None and not getattr(ds_msh, "_w_folded", False):
+            w = ds_msh.apply_ds_msh_to_w(self.layer_id, w)
         k = self.key(xk)
         v = self.value(xv)
         
@@ -693,19 +804,48 @@ class RWKV7aTimeMix(nn.Module):
         else:
             new_k, neg_kk, kka = RWKV7_TMIX_KK_PRE_BF16_V5_CUDA(k, self.k_k, a, self.k_a, N)
         
-        # 4. Быстрый перенос скрытого состояния v (state transfer)
+        # 4. Быстрый перенос скрытого состояния v (state transfer) + CALM-Router
         if self.layer_id == 0:
             v_first = v
         else:
             v12 = (xv @ self.v1) @ self.v2
             v = RWKV7_TMIX_VRES_GATE_BF16_V1_CUDA(v, v_first, self.v0, v12)
+        if ds_msh is not None and calm_cue is not None:
+            v = ds_msh.apply_calm_to_v(self.layer_id, x, calm_cue, v)
             
         # 5. Вычисление основного оператора внимания
-        y, final_att = rwkv7_op(r, w, new_k, v, neg_kk, kka, state=init_att, head_size=N)
+        spec_out_buf = getattr(self, "_spec_out_states_buf", None)
+        if spec_out_buf is not None and init_att is not None and load_rwkv7_t1_fused_cuda(verbose=False):
+            y_bf = torch.empty((B, T, C), dtype=torch.bfloat16, device=r.device)
+            torch.ops.rwkv7_t1_fused.wkv7_infer_spec_save_states(
+                init_att, r.to(torch.bfloat16).contiguous(), w.to(torch.bfloat16).contiguous(),
+                new_k.to(torch.bfloat16).contiguous(), v.to(torch.bfloat16).contiguous(),
+                neg_kk.to(torch.bfloat16).contiguous(), kka.to(torch.bfloat16).contiguous(),
+                y_bf, spec_out_buf,
+            )
+            y = y_bf.to(dtype=r.dtype)
+            final_att = spec_out_buf[-1]
+        else:
+            y, final_att = rwkv7_op(
+                r, w, new_k, v, neg_kk, kka, state=init_att, head_size=N,
+                inplace_state=getattr(self, "_inplace_wkv", False),
+            )
         
         # 6. Групповая нормировка и рекуррентная коррекция в едином быстром ядре
         if N != 64:
             xg_out = tmix_lnx_rkvres_xg_fallback(y, r, new_k, v, self.r_k, self.ln_x.weight, self.ln_x.bias, g, N)
+        elif (
+            T == 1
+            and not torch.is_grad_enabled()
+            and y.is_cuda
+            and y.dtype == torch.bfloat16
+            and self.ln_x.weight.dtype == torch.bfloat16
+            and load_rwkv7_t1_fused_cuda(verbose=False)
+        ):
+            xg_out = torch.ops.rwkv7_t1_fused.tmix_lnx_rkvres_xg_t1(
+                y.contiguous(), r.contiguous(), new_k.contiguous(), v.contiguous(),
+                self.r_k.contiguous(), self.ln_x.weight.contiguous(), self.ln_x.bias.contiguous(), g.contiguous(),
+            )
         else:
             xg_out = RWKV7_TMIX_LNX_RKVRES_XG_BF16_V1_CUDA(y, r, new_k, v, self.r_k, self.ln_x.weight, self.ln_x.bias, g)
         
@@ -714,6 +854,61 @@ class RWKV7aTimeMix(nn.Module):
             'att': final_att
         }
         return self.output(xg_out), v_first, next_state
+
+    def write_virtual_tokens(
+        self,
+        x_virt: torch.Tensor,
+        v_first: Optional[torch.Tensor],
+        init_att: torch.Tensor,
+        w_preserve_shift: torch.Tensor,
+        v_scale: torch.Tensor,
+        a_scale: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Способ 4А: записывает K=16 виртуальных латентных токенов напрямую в матрицу состояния S_l
+        через родные проекции RWKV-7 (W_k, W_v, W_w, W_a + Ampere-ядро rwkv7_op),
+        не изменяя shift реального токена и защищая текущее состояние S_l сдвигом w_preserve_shift.
+        """
+        B, T, C = x_virt.shape
+        N = self.head_size
+        zero_first = torch.zeros((B, 1, C), dtype=x_virt.dtype, device=x_virt.device)
+        shifted = torch.cat([zero_first, x_virt[:, :-1, :]], dim=1) if T > 1 else zero_first
+        xx = shifted - x_virt
+
+        xw = x_virt + xx * self.x_w
+        xk = x_virt + xx * self.x_k
+        xv = x_virt + xx * self.x_v
+        xa = x_virt + xx * self.x_a
+
+        w = self.w0 + torch.tanh(xw @ self.w1) @ self.w2 - w_preserve_shift.to(dtype=x_virt.dtype)
+        k = self.key(xk)
+        v = self.value(xv)
+        a = torch.sigmoid(self.a0 + (xa @ self.a1) @ self.a2) * a_scale.to(dtype=x_virt.dtype)
+
+        H = C // N
+        u_kk = (k * self.k_k).view(B, T, H, N)
+        inv_d = torch.rsqrt(u_kk.float().pow(2).sum(dim=-1, keepdim=True) + 1e-12).to(dtype=k.dtype)
+        kk = (u_kk * inv_d).reshape(B, T, C)
+        new_k = k * (1.0 + (a - 1.0) * self.k_a)
+        neg_kk = -kk
+        kka = kk * a
+
+        if self.layer_id == 0 or v_first is None:
+            v_first_out = v
+        else:
+            v12 = (xv @ self.v1) @ self.v2
+            v = v + (v_first - v) * torch.sigmoid(self.v0 + v12)
+            v_first_out = v_first
+
+        v_eff = v * v_scale.to(dtype=v.dtype)
+        dummy_r = new_k.detach() * 0.0
+        _, final_att = rwkv7_op(
+            dummy_r, w, new_k, v_eff, neg_kk, kka,
+            state=init_att,
+            head_size=N,
+            inplace_state=False,
+        )
+        return final_att, v_first_out
 
 
 class RWKV7aChannelMix(nn.Module):
@@ -735,12 +930,26 @@ class RWKV7aChannelMix(nn.Module):
         else:
             last_x = state['shift']
             
-        shifted_x = torch.cat([last_x, x[:, :-1]], dim=1) if T > 1 else last_x
-        xx = shifted_x - x
-        
-        k = x + xx * self.x_k
-        k = torch.relu(self.key(k)) ** 2
-        y = self.value(k)
+        if (
+            T == 1
+            and state is not None
+            and not torch.is_grad_enabled()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and last_x.dtype == torch.bfloat16
+            and self.x_k.dtype == torch.bfloat16
+            and load_rwkv7_t1_fused_cuda(verbose=False)
+        ):
+            k = torch.ops.rwkv7_t1_fused.cmix_shift_t1(x.contiguous(), last_x.contiguous(), self.x_k.view(-1))
+            k = self.key(k)
+            torch.ops.rwkv7_t1_fused.relu_sq_inplace(k)
+            y = self.value(k)
+        else:
+            shifted_x = torch.cat([last_x, x[:, :-1]], dim=1) if T > 1 else last_x
+            xx = shifted_x - x
+            k = x + xx * self.x_k
+            k = torch.relu(self.key(k)) ** 2
+            y = self.value(k)
         
         next_state = {
             'shift': x[:, -1:, :].clone()
@@ -761,16 +970,22 @@ class RWKV7aBlock(nn.Module):
         if layer_id == 0:
             self.ln0 = nn.LayerNorm(embed_dim)
 
-    def forward(self, x, idx, v_first, state=None):
+    def forward(self, x, idx, v_first, state=None, ds_msh=None, calm_cue=None):
         if self.layer_id == 0:
             x = self.ln0(x)
             
         att_state = state['att'] if state is not None else None
-        xx, v_first, next_att_state = self.att(self.ln1(x), v_first, state=att_state)
+        x_att_in = self.ln1(x)
+        if getattr(self, "_spec_att_sh_buf", None) is not None:
+            self._spec_att_sh_buf.copy_(x_att_in)
+        xx, v_first, next_att_state = self.att(x_att_in, v_first, state=att_state, ds_msh=ds_msh, calm_cue=calm_cue)
         x = x + xx
         
         ffn_state = state['ffn'] if state is not None else None
-        xx, next_ffn_state = self.ffn(self.ln2(x), idx, state=ffn_state)
+        x_ffn_in = self.ln2(x)
+        if getattr(self, "_spec_ffn_sh_buf", None) is not None:
+            self._spec_ffn_sh_buf.copy_(x_ffn_in)
+        xx, next_ffn_state = self.ffn(x_ffn_in, idx, state=ffn_state)
         x = x + xx
         
         next_block_state = {
@@ -786,11 +1001,11 @@ class RWKV7aBlock(nn.Module):
 
 class DynamicMemoryProbes(nn.Module):
     """
-    Зонды памяти P_l: базовые обучаемые ключи [N=24, M=8, H=32, d_h=64]
-    + динамическая поправка от скрытого состояния последнего токена чанка h_l in R^2048.
-    Считывание матрицы ассоциативной памяти S_l:
-        R_l = einsum('b m h d, b h d k -> b m h k', P_l, S_l)
-    Бюджет параметров: ~1.11 млн.
+    Зонды памяти P_l v3.1:
+    - Уникальные базовые ключи P_base [N=24, M=8, H=32, d_h=64]
+    - Погрупповая динамическая поправка delta_p на n_head_groups=4 групп голов (по 8 голов)
+    - Исправленное считывание по оси ключа k матрицы S_l [B, H, d_v, d_k]:
+        R_l = einsum('b m h k, b h d k -> b m h d', P_l, S_l)  (S_l @ P_l)
     """
     def __init__(
         self,
@@ -799,6 +1014,7 @@ class DynamicMemoryProbes(nn.Module):
         head_dim: int = 64,
         n_probes: int = 8,
         hidden_size: int = 2048,
+        n_head_groups: int = 4,
     ):
         super().__init__()
         self.n_layer = n_layer
@@ -806,21 +1022,16 @@ class DynamicMemoryProbes(nn.Module):
         self.head_dim = head_dim
         self.n_probes = n_probes
         self.hidden_size = hidden_size
+        self.n_head_groups = int(n_head_groups) if (n_heads % int(n_head_groups) == 0) else 1
+        self.heads_per_group = n_heads // self.n_head_groups
 
-        # 1. Базовые ключи P_base [24, 8, 32, 64] -> 393 216 параметров
         self.p_base = nn.Parameter(torch.randn(n_layer, n_probes, n_heads, head_dim) * 0.02)
-
-        # 2. Общая нелинейная проекция h_l: 2048 -> 256 -> 524 544 параметров
         self.shared_proj = nn.Sequential(
             nn.Linear(hidden_size, 256),
             nn.SiLU()
         )
-
-        # 3. Динамическая голова модуляции: 256 -> (n_probes * head_dim = 512) -> 131 584 параметров
-        self.delta_proj = nn.Linear(256, n_probes * head_dim)
-
-        # 4. Обучаемые послойные масштабирующие коэффициенты [24, 1, 8, 1, 64] -> 12 288 параметров
-        self.layer_scales = nn.Parameter(torch.ones(n_layer, 1, n_probes, 1, head_dim) * 0.1)
+        self.delta_proj = nn.Linear(256, n_probes * self.n_head_groups * head_dim)
+        self.layer_scales = nn.Parameter(torch.ones(n_layer, 1, n_probes, self.n_head_groups, 1, head_dim) * 0.1)
 
     def forward(
         self,
@@ -828,28 +1039,14 @@ class DynamicMemoryProbes(nn.Module):
         state_s: torch.Tensor,
         h_last: torch.Tensor
     ) -> torch.Tensor:
-        """
-        Args:
-            layer_idx: индекс слоя RWKV-7 (0..23)
-            state_s: матрица состояния [B, H=32, d_h=64, d_h=64]
-            h_last: вектор скрытого состояния последнего токена чанка [B, hidden_size=2048]
-        Returns:
-            R_l: считанные представления [B, n_probes=8, hidden_size=2048]
-        """
         B = state_s.shape[0]
-
-        # Динамическая поправка: [B, 256] -> [B, 8, 1, 64]
         h_feat = self.shared_proj(h_last)
-        delta_p = self.delta_proj(h_feat).view(B, self.n_probes, 1, self.head_dim)
-        delta_p = delta_p * self.layer_scales[layer_idx]
-
-        # P_l: [B, 8, 32, 64]
+        delta_p = self.delta_proj(h_feat).view(B, self.n_probes, self.n_head_groups, 1, self.head_dim)
+        delta_p = (delta_p * self.layer_scales[layer_idx]).expand(-1, -1, -1, self.heads_per_group, -1)
+        delta_p = delta_p.reshape(B, self.n_probes, self.n_heads, self.head_dim)
         p_l = self.p_base[layer_idx].unsqueeze(0) + delta_p
-
-        # R_l: einsum('b m h d, b h d k -> b m h k', p_l, state_s) -> [B, 8, 32, 64]
-        r_l = torch.einsum('bmhd,bhdk->bmhk', p_l, state_s)
-
-        # Объединяем головы H * d_h = 32 * 64 = 2048 -> [B, 8, 2048]
+        # Свёртка по последней оси k матрицы S_l [B, H, d, k] -> [B, M, H, d]
+        r_l = torch.einsum('bmhk,bhdk->bmhd', p_l, state_s)
         return r_l.reshape(B, self.n_probes, self.n_heads * self.head_dim)
 
     def forward_all_layers(
@@ -857,29 +1054,23 @@ class DynamicMemoryProbes(nn.Module):
         states_stack: torch.Tensor,
         h_last_stack: torch.Tensor
     ) -> torch.Tensor:
-        """
-        Векторизованное считывание сразу по всем 24 слоям без питоновского цикла:
-            states_stack: [B, 24, 32, 64, 64]
-            h_last_stack: [B, 24, 2048]
-        Returns: [B, 24, n_probes=8, 2048]
-        """
         B, L = states_stack.shape[0], states_stack.shape[1]
-        h_feat = self.shared_proj(h_last_stack)  # [B, L, 256]
-        delta_p = self.delta_proj(h_feat).view(B, L, self.n_probes, 1, self.head_dim)
-        scales = self.layer_scales.squeeze(1).unsqueeze(0)  # [1, L, 8, 1, 64]
-        p_all = self.p_base.unsqueeze(0) + delta_p * scales  # [B, L, 8, 32, 64]
-        r_all = torch.einsum('blmhd,blhdk->blmhk', p_all, states_stack)
+        h_feat = self.shared_proj(h_last_stack)
+        delta_p = self.delta_proj(h_feat).view(B, L, self.n_probes, self.n_head_groups, 1, self.head_dim)
+        scales = self.layer_scales.squeeze(1).unsqueeze(0)  # [1, L, M, G, 1, d_h]
+        delta_p = (delta_p * scales).expand(-1, -1, -1, -1, self.heads_per_group, -1)
+        delta_p = delta_p.reshape(B, L, self.n_probes, self.n_heads, self.head_dim)
+        p_all = self.p_base.unsqueeze(0) + delta_p
+        # Свёртка по последней оси k матрицы S_l [B, L, H, d, k] -> [B, L, M, H, d]
+        r_all = torch.einsum('blmhk,blhdk->blmhd', p_all, states_stack)
         return r_all.reshape(B, L, self.n_probes, self.n_heads * self.head_dim)
 
 
 class FactorizedQueryProjection(nn.Module):
     """
-    Проекция запросов W_q:
-    Факторизация по 32 головам:
-      - Общий слой над (M * d_h = 8 * 64 = 512 -> 64) [32 768 параметров]
-      - Послойная матрица (32 * 64 = 2048 -> 512) для каждого из 24 слоев [25.18 млн параметров]
-    Итоговый тензор запросов: Q in R^[B, 24, 512].
-    Бюджет параметров: ~25.20 млн.
+    Погрупповая проекция запросов W_q v3.1:
+    Формирует z_groups=8 независимых векторов [B, 24, 8, 512] на слой (по 1 на 4 головы),
+    расширяя пропускную способность bus_cross_attn в 8x при компактном бюджете весов.
     """
     def __init__(
         self,
@@ -887,7 +1078,9 @@ class FactorizedQueryProjection(nn.Module):
         n_heads: int = 32,
         head_dim: int = 64,
         n_probes: int = 8,
-        d_attn: int = 512
+        d_attn: int = 512,
+        layer_rank: int = 32,
+        z_groups: int = 8,
     ):
         super().__init__()
         self.n_layer = n_layer
@@ -895,36 +1088,33 @@ class FactorizedQueryProjection(nn.Module):
         self.head_dim = head_dim
         self.n_probes = n_probes
         self.d_attn = d_attn
+        self.layer_rank = int(layer_rank)
+        self.z_groups = int(z_groups) if (n_heads % int(z_groups) == 0) else 1
+        self.heads_per_z_group = n_heads // self.z_groups
+        d_grp_in = self.heads_per_z_group * head_dim
 
-        # Общий слой по головам: 512 -> 64
         self.head_proj = nn.Linear(n_probes * head_dim, head_dim)
-
-        # Послойный линейный слой для каждого из 24 слоев: 2048 -> 512
-        self.layer_projs = nn.ModuleList([
-            nn.Linear(n_heads * head_dim, d_attn) for _ in range(n_layer)
-        ])
+        self.base_proj = nn.Linear(d_grp_in, d_attn, bias=True)
+        self.group_embed = nn.Parameter(torch.randn(1, 1, self.z_groups, d_attn) * 0.02)
+        self.layer_lora_A = nn.Parameter(torch.randn(n_layer, self.layer_rank, d_grp_in) * 0.02)
+        self.layer_lora_B = nn.Parameter(torch.zeros(n_layer, d_attn, self.layer_rank))
+        self.layer_bias = nn.Parameter(torch.zeros(n_layer, d_attn))
+        self._eval_wb_cache = None
 
     def forward(self, r_all_layers: Union[List[torch.Tensor], torch.Tensor]) -> torch.Tensor:
-        """
-        Args:
-            r_all_layers: список из 24 тензоров [B, 8, 2048] или единый тензор [B, 24, 8, 2048]
-        Returns:
-            Q: тензор запросов [B, n_layer=24, d_attn=512]
-        """
         r_stack = torch.stack(r_all_layers, dim=1) if isinstance(r_all_layers, list) else r_all_layers
         B, L = r_stack.shape[0], r_stack.shape[1]
-
-        # [B, L, 8, 32, 64] -> [B, L, 32, 8, 64] -> [B, L, 32, 512]
         r_heads = r_stack.view(B, L, self.n_probes, self.n_heads, self.head_dim).permute(0, 1, 3, 2, 4)
         r_heads = r_heads.reshape(B, L, self.n_heads, self.n_probes * self.head_dim)
+        head_out = self.head_proj(r_heads)  # [B, L, H, head_dim]
+        grp_in = head_out.reshape(B, L, self.z_groups, self.heads_per_z_group * self.head_dim)
 
-        # Общая батчированная проекция голов: [B, L, 32, 64] -> [B, L, 2048]
-        head_out = self.head_proj(r_heads).reshape(B, L, self.n_heads * self.head_dim)
-
-        # Векторизованный GEMM по 24 слоям с сохранением исходных весов layer_projs
-        w_stack = torch.stack([p.weight for p in self.layer_projs], dim=0)  # [24, 512, 2048]
-        b_stack = torch.stack([p.bias for p in self.layer_projs], dim=0)    # [24, 512]
-        return torch.einsum('bld,lod->blo', head_out, w_stack) + b_stack.unsqueeze(0)
+        dt = grp_in.dtype
+        base_out = self.base_proj(grp_in)
+        low = torch.einsum("blgd,lrd->blgr", grp_in, self.layer_lora_A.to(dtype=dt))
+        delta = torch.einsum("blgr,lor->blgo", low, self.layer_lora_B.to(dtype=dt))
+        out = base_out + delta + self.layer_bias.to(dtype=dt).view(1, L, 1, -1) + self.group_embed.to(dtype=dt)
+        return out[:, :, 0, :] if self.z_groups == 1 else out
 
 
 class PerceiverSoftPromptAggregator(nn.Module):
@@ -1313,6 +1503,177 @@ class RWKV7aLM(nn.Module):
         self.use_cuda_graph = True
         self._cg_cache = {}
         self._cg_split_cache = {}
+        self._cg_unified_cache = {}
+        self._cg_spec_cache = {}
+        self.mac_readouts = nn.ModuleDict()
+        self.ds_msh: Optional[nn.Module] = None
+        self.pointer_head: Optional[nn.Module] = None
+        self._active_mac_z: Optional[torch.Tensor] = None
+        self._active_mac_mask: Optional[torch.Tensor] = None
+        self._active_mac_kv: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None
+        self._active_mac_kv_has_null: bool = False
+        self._active_mac_scale: Optional[torch.Tensor] = None
+        self._mac_ctx_version: int = 0
+        self._cg_mac_max_slots: int = 544
+        self._active_ptr_ctx: Optional[Dict[str, torch.Tensor]] = None
+        self._active_ptr_scale: Optional[torch.Tensor] = None
+        self._ptr_ctx_version: int = 0
+        self._cg_ptr_max_slots: int = 512
+        self._last_tail_toks: Optional[torch.Tensor] = None
+        self._tail_toks_version: int = 0
+        self._cg_prev1_ref: Optional[torch.Tensor] = None
+        self._cg_prev2_ref: Optional[torch.Tensor] = None
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        dm = getattr(self, "ds_msh", None)
+        if dm is not None and hasattr(self, "blocks"):
+            if mode:
+                dm.unfold_from_rwkv(self.blocks)
+            else:
+                dm.fold_into_rwkv(self.blocks)
+        return self
+
+    def set_mac_context(
+        self,
+        z_mem: Optional[torch.Tensor],
+        mem_mask: Optional[torch.Tensor] = None,
+        precompute_kv: bool = False,
+    ) -> None:
+        self._active_mac_z = z_mem
+        self._active_mac_mask = mem_mask
+        if precompute_kv and (z_mem is not None) and len(self.mac_readouts) > 0:
+            self._active_mac_kv = {k: m.precompute_kv(z_mem) for k, m in self.mac_readouts.items()}
+        else:
+            self._active_mac_kv = None
+        self._mac_ctx_version += 1
+
+    def set_pointer_context(
+        self,
+        vcro_slots: Optional[torch.Tensor],
+        vcro_tok_ids: Optional[torch.Tensor],
+        chunk_valid_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        if self.pointer_head is None or vcro_slots is None or vcro_tok_ids is None:
+            self._active_ptr_ctx = None
+        else:
+            self._active_ptr_ctx = self.pointer_head.precompute_context(
+                vcro_slots, vcro_tok_ids, self.emb, chunk_valid_mask=chunk_valid_mask
+            )
+        self._ptr_ctx_version += 1
+
+    def clear_mac_context(self) -> None:
+        self._active_mac_z = None
+        self._active_mac_mask = None
+        self._active_mac_kv = None
+        self._mac_ctx_version += 1
+        self._active_ptr_ctx = None
+        self._ptr_ctx_version += 1
+        self._last_tail_toks = None
+        self._tail_toks_version += 1
+
+    def _alloc_cg_ptr_bufs(self, B: int, device: torch.device) -> Tuple[Optional[Dict[str, torch.Tensor]], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if self.pointer_head is None:
+            return None, None, None, None
+        max_s = int(self._cg_ptr_max_slots)
+        ph = self.pointer_head
+        dt_p = ph.k_slot_proj.weight.dtype
+        cg_ptr_ctx = {
+            "k_sem": torch.zeros((B, ph.n_heads, max_s, ph.head_dim), dtype=dt_p, device=device),
+            "toks": torch.zeros((B, max_s), dtype=torch.long, device=device),
+            "prev1": torch.full((B, max_s), -1, dtype=torch.long, device=device),
+            "prev2": torch.full((B, max_s), -1, dtype=torch.long, device=device),
+            "prev3": torch.full((B, max_s), -1, dtype=torch.long, device=device),
+            "mask": torch.zeros((B, max_s), dtype=torch.bool, device=device),
+        }
+        cg_ptr_active = torch.zeros((1,), dtype=torch.float32, device=device)
+        cg_prev1 = torch.full((B, 1), -1, dtype=torch.long, device=device)
+        cg_prev2 = torch.full((B, 1), -1, dtype=torch.long, device=device)
+        return cg_ptr_ctx, cg_ptr_active, cg_prev1, cg_prev2
+
+    def _sync_ptr_to_cg(self, cache: Dict[str, Any], B: int) -> None:
+        cg_ptr_ctx = cache.get("ptr_ctx")
+        if cg_ptr_ctx is None:
+            return
+        cur_tver = int(self._tail_toks_version)
+        if cache.get("tail_ver", -1) != cur_tver:
+            cache["tail_ver"] = cur_tver
+            if self._last_tail_toks is not None and self._last_tail_toks.shape[0] >= B:
+                cache["prev1"].copy_(self._last_tail_toks[:B, -1:])
+                cache["prev2"].copy_(self._last_tail_toks[:B, -2:-1])
+            else:
+                cache["prev1"].fill_(-1)
+                cache["prev2"].fill_(-1)
+        cur_pver = int(self._ptr_ctx_version)
+        if cache.get("ptr_ver", -1) == cur_pver:
+            return
+        cache["ptr_ver"] = cur_pver
+        src = self._active_ptr_ctx
+        if src is None:
+            cache["ptr_active"].fill_(0.0)
+            cg_ptr_ctx["mask"].zero_()
+            return
+        max_s = int(cg_ptr_ctx["mask"].shape[1])
+        s_len = min(max_s, int(src["toks"].shape[1]))
+        cg_ptr_ctx["k_sem"][:, :, :s_len, :].copy_(src["k_sem"][:B, :, :s_len, :])
+        cg_ptr_ctx["toks"].zero_()
+        cg_ptr_ctx["toks"][:, :s_len].copy_(src["toks"][:B, :s_len])
+        for pk in ("prev1", "prev2", "prev3"):
+            cg_ptr_ctx[pk].fill_(-1)
+            cg_ptr_ctx[pk][:, :s_len].copy_(src[pk][:B, :s_len])
+        cg_ptr_ctx["mask"].zero_()
+        cg_ptr_ctx["mask"][:, :s_len].copy_(src["mask"][:B, :s_len])
+        cache["ptr_active"].fill_(1.0)
+
+    def _alloc_cg_mac_bufs(self, B: int, device: torch.device) -> Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if len(self.mac_readouts) == 0:
+            return {}, None, None
+        max_s = int(self._cg_mac_max_slots)
+        cg_mac_kv: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for k_name, mod in self.mac_readouts.items():
+            dt_m = mod.k_proj.weight.dtype
+            k_buf = torch.zeros((B, mod.num_heads, max_s + 1, mod.head_dim), dtype=dt_m, device=device)
+            v_buf = torch.zeros((B, mod.num_heads, max_s + 1, mod.head_dim), dtype=dt_m, device=device)
+            k_buf[:, :, 0:1, :].copy_(mod.k_null.to(device=device, dtype=dt_m).expand(B, -1, -1, -1))
+            cg_mac_kv[k_name] = (k_buf, v_buf)
+        cg_mac_mask = torch.zeros((B, max_s + 1), dtype=torch.bool, device=device)
+        cg_mac_mask[:, 0] = True
+        cg_mac_active = torch.zeros((1,), dtype=torch.float32, device=device)
+        return cg_mac_kv, cg_mac_mask, cg_mac_active
+
+    def _sync_mac_to_cg(self, cache: Dict[str, Any], B: int) -> None:
+        cg_mac_kv = cache.get("mac_kv")
+        if not cg_mac_kv:
+            return
+        cur_ver = int(self._mac_ctx_version)
+        if cache.get("mac_ver", -1) == cur_ver:
+            return
+        cache["mac_ver"] = cur_ver
+        src_kv = self._active_mac_kv
+        if src_kv is None and self._active_mac_z is not None:
+            src_kv = {k: m.precompute_kv(self._active_mac_z) for k, m in self.mac_readouts.items()}
+            self._active_mac_kv = src_kv
+        if src_kv is None:
+            cache["mac_active"].fill_(0.0)
+            cache["mac_mask"].zero_()
+            cache["mac_mask"][:, 0] = True
+            return
+        max_s = int(cache["mac_mask"].shape[1]) - 1
+        s_len = min(max_s, int(next(iter(src_kv.values()))[0].shape[2]))
+        for k_name, (cg_k, cg_v) in cg_mac_kv.items():
+            mod = self.mac_readouts[k_name]
+            cg_k[:, :, 0:1, :].copy_(mod.k_null.to(device=cg_k.device, dtype=cg_k.dtype).expand(B, -1, -1, -1))
+            cg_v[:, :, 0:1, :].zero_()
+            sk, sv = src_kv[k_name]
+            cg_k[:, :, 1 : 1 + s_len, :].copy_(sk[:B, :, :s_len, :])
+            cg_v[:, :, 1 : 1 + s_len, :].copy_(sv[:B, :, :s_len, :])
+        cache["mac_mask"].zero_()
+        cache["mac_mask"][:, 0] = True
+        if self._active_mac_mask is not None:
+            cache["mac_mask"][:, 1 : 1 + s_len].copy_(self._active_mac_mask[:B, :s_len])
+        else:
+            cache["mac_mask"][:, 1 : 1 + s_len] = True
+        cache["mac_active"].fill_(1.0)
 
     def get_initial_states(self, batch_size: int, device: torch.device, dtype: Optional[torch.dtype] = None) -> List[Dict[str, Any]]:
         if dtype is None:
@@ -1339,6 +1700,8 @@ class RWKV7aLM(nn.Module):
         return_layer_hiddens: bool = True,
         symbolic_contour: Optional[Any] = None,
         compute_logits: bool = True,
+        last_token_only: bool = False,
+        tok_cpu: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], List[Dict[str, Any]], Optional[torch.Tensor], torch.Tensor, List[torch.Tensor]]:
         # Быстрый путь CUDA Graph для пошагового инференса (произвольный батч B, T=1)
         if (
@@ -1352,13 +1715,26 @@ class RWKV7aLM(nn.Module):
             and not self.training
             and not torch.is_grad_enabled()
             and idx.is_cuda
+            and compute_logits
         ):
             if symbolic_contour is None:
                 return self._forward_one_cuda_graph(idx, states, return_layer_hiddens)
             elif self.n_layer >= 4:
-                return self._forward_one_cuda_graph_split(idx, states, symbolic_contour, return_layer_hiddens)
+                mb_obj = getattr(symbolic_contour, "__self__", None)
+                if (
+                    mb_obj is not None
+                    and hasattr(mb_obj, "symbolic")
+                    and hasattr(mb_obj.symbolic, "rosa")
+                    and hasattr(mb_obj.symbolic, "engram")
+                    and hasattr(mb_obj.symbolic.engram, "step_t1_cpu_read")
+                ):
+                    return self._forward_one_cuda_graph_unified(idx, states, mb_obj, return_layer_hiddens, tok_cpu=tok_cpu)
+                return self._forward_one_cuda_graph_split(idx, states, symbolic_contour, return_layer_hiddens, tok_cpu=tok_cpu)
 
-        return self._forward_eager(idx, inputs_embeds, states, targets, return_layer_hiddens, symbolic_contour, compute_logits=compute_logits)
+        return self._forward_eager(
+            idx, inputs_embeds, states, targets, return_layer_hiddens, symbolic_contour,
+            compute_logits=compute_logits, last_token_only=last_token_only, tok_cpu=tok_cpu,
+        )
 
     def _forward_one_cuda_graph(
         self,
@@ -1369,7 +1745,9 @@ class RWKV7aLM(nn.Module):
         B = int(idx.shape[0])
         att_dtype = states[0]['att']['att'].dtype
         device = idx.device
-        cache_key = (B, device, att_dtype)
+        use_mac = bool((self._active_mac_z is not None or self._active_mac_kv is not None) and len(self.mac_readouts) > 0)
+        use_ptr = bool(self._active_ptr_ctx is not None and self.pointer_head is not None)
+        cache_key = (B, device, att_dtype, use_mac, use_ptr)
         cache = self._cg_cache.get(cache_key) if isinstance(self._cg_cache, dict) else None
 
         if cache is None:
@@ -1377,11 +1755,11 @@ class RWKV7aLM(nn.Module):
             cg_states = [
                 {
                     'att': {
-                        'shift': states[l]['att']['shift'].clone(),
+                        'shift': states[l]['att']['shift'].to(dtype=self.head.weight.dtype).clone(),
                         'att': states[l]['att']['att'].clone(),
                     },
                     'ffn': {
-                        'shift': states[l]['ffn']['shift'].clone(),
+                        'shift': states[l]['ffn']['shift'].to(dtype=self.head.weight.dtype).clone(),
                     },
                 }
                 for l in range(self.n_layer)
@@ -1392,33 +1770,60 @@ class RWKV7aLM(nn.Module):
                 for _ in range(self.n_layer)
             ]
 
-            s = torch.cuda.Stream(device=device)
-            s.wait_stream(torch.cuda.current_stream(device=device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    out_logits, next_st, _, _, out_hiddens = self._forward_eager(
-                        cg_idx, None, cg_states, None, return_layer_hiddens=True
-                    )
-                    for l in range(self.n_layer):
-                        cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
-                        cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
-                        cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
-                    cg_logits.copy_(out_logits)
-                    for l in range(self.n_layer):
-                        cg_hiddens[l].copy_(out_hiddens[l])
+            cg_mac_kv, cg_mac_mask, cg_mac_active = self._alloc_cg_mac_bufs(B, device) if use_mac else ({}, None, None)
+            cg_ptr_ctx, cg_ptr_active, cg_prev1, cg_prev2 = self._alloc_cg_ptr_bufs(B, device) if use_ptr else (None, None, None, None)
+            saved_mac = (
+                self._active_mac_z, self._active_mac_mask, self._active_mac_kv, self._active_mac_kv_has_null, self._active_mac_scale,
+                self._active_ptr_ctx, self._active_ptr_scale, self._cg_prev1_ref, self._cg_prev2_ref,
+            )
+            self._active_mac_z = None
+            self._active_mac_mask = cg_mac_mask
+            self._active_mac_kv = cg_mac_kv if cg_mac_kv else None
+            self._active_mac_kv_has_null = bool(cg_mac_kv)
+            self._active_mac_scale = cg_mac_active
+            self._active_ptr_ctx = cg_ptr_ctx
+            self._active_ptr_scale = cg_ptr_active
+            self._cg_prev1_ref = cg_prev1
+            self._cg_prev2_ref = cg_prev2
+            for l in range(self.n_layer):
+                self.blocks[l].att._inplace_wkv = True
+            try:
+                s = torch.cuda.Stream(device=device)
+                s.wait_stream(torch.cuda.current_stream(device=device))
+                with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=False):
+                    for _ in range(3):
+                        out_logits, next_st, _, _, out_hiddens = self._forward_eager(
+                            cg_idx, None, cg_states, None, return_layer_hiddens=True
+                        )
+                        for l in range(self.n_layer):
+                            cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
+                            if next_st[l]['att']['att'].data_ptr() != cg_states[l]['att']['att'].data_ptr():
+                                cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
+                            cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
+                        cg_logits.copy_(out_logits)
+                        for l in range(self.n_layer):
+                            cg_hiddens[l].copy_(out_hiddens[l])
 
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    out_logits, next_st, _, _, out_hiddens = self._forward_eager(
-                        cg_idx, None, cg_states, None, return_layer_hiddens=True
-                    )
-                    for l in range(self.n_layer):
-                        cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
-                        cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
-                        cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
-                    cg_logits.copy_(out_logits)
-                    for l in range(self.n_layer):
-                        cg_hiddens[l].copy_(out_hiddens[l])
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        out_logits, next_st, _, _, out_hiddens = self._forward_eager(
+                            cg_idx, None, cg_states, None, return_layer_hiddens=True
+                        )
+                        for l in range(self.n_layer):
+                            cg_states[l]['att']['shift'].copy_(next_st[l]['att']['shift'])
+                            if next_st[l]['att']['att'].data_ptr() != cg_states[l]['att']['att'].data_ptr():
+                                cg_states[l]['att']['att'].copy_(next_st[l]['att']['att'])
+                            cg_states[l]['ffn']['shift'].copy_(next_st[l]['ffn']['shift'])
+                        cg_logits.copy_(out_logits)
+                        for l in range(self.n_layer):
+                            cg_hiddens[l].copy_(out_hiddens[l])
+            finally:
+                (
+                    self._active_mac_z, self._active_mac_mask, self._active_mac_kv, self._active_mac_kv_has_null, self._active_mac_scale,
+                    self._active_ptr_ctx, self._active_ptr_scale, self._cg_prev1_ref, self._cg_prev2_ref,
+                ) = saved_mac
+                for l in range(self.n_layer):
+                    self.blocks[l].att._inplace_wkv = False
 
             torch.cuda.current_stream(device=device).wait_stream(s)
             for l in range(self.n_layer):
@@ -1433,6 +1838,16 @@ class RWKV7aLM(nn.Module):
                 'states': cg_states,
                 'logits': cg_logits,
                 'hiddens': cg_hiddens,
+                'mac_kv': cg_mac_kv,
+                'mac_mask': cg_mac_mask,
+                'mac_active': cg_mac_active,
+                'mac_ver': -1,
+                'ptr_ctx': cg_ptr_ctx,
+                'ptr_active': cg_ptr_active,
+                'prev1': cg_prev1,
+                'prev2': cg_prev2,
+                'ptr_ver': -1,
+                'tail_ver': -1,
             }
             if not isinstance(self._cg_cache, dict):
                 self._cg_cache = {}
@@ -1445,8 +1860,405 @@ class RWKV7aLM(nn.Module):
                 cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
                 cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
 
-        cache['idx'].copy_(idx)
+        self._sync_mac_to_cg(cache, B)
+        self._sync_ptr_to_cg(cache, B)
+        cache['idx'].copy_(idx.clamp(0, self.vocab_size - 1))
         cache['graph'].replay()
+        return cache['logits'], cg_states, None, None, (cache['hiddens'] if return_layer_hiddens else [])
+
+    @torch.no_grad()
+    def forward_spec_verify(
+        self,
+        idx: torch.Tensor,
+        states: List[Dict[str, Any]],
+        memory_bus: Optional[Any] = None,
+        tok_cpu: Optional[torch.Tensor] = None,
+    ):
+        """
+        Параллельная верификация T_spec токенов (B=1) в 1 статическом CUDA Graph с сохранением
+        точных промежуточных состояний S_l, att.shift и ffn.shift для каждого t=0..T_spec-1.
+        """
+        B, T = int(idx.shape[0]), int(idx.shape[1])
+        assert B == 1 and T >= 2, "forward_spec_verify поддерживает B=1, T>=2"
+        att_dtype = states[0]['att']['att'].dtype
+        device = idx.device
+        sym = getattr(memory_bus, "symbolic", None) if memory_bus is not None else None
+        use_rosa = bool(sym is not None and getattr(sym, "enable_rosa", False))
+        use_engram = bool(sym is not None and getattr(sym, "enable_engram", False))
+        use_mac = bool((self._active_mac_z is not None or self._active_mac_kv is not None) and len(self.mac_readouts) > 0)
+        use_ptr = bool(self._active_ptr_ctx is not None and self.pointer_head is not None)
+        cache_key = (B, T, device, att_dtype, use_mac, use_ptr, use_rosa, use_engram)
+        cache = self._cg_spec_cache.get(cache_key) if isinstance(self._cg_spec_cache, dict) else None
+
+        if cache is None:
+            H = self.n_embd // self.head_size
+            cg_idx = torch.zeros((B, T), dtype=torch.long, device=device)
+            cg_init_states = [
+                {
+                    'att': {
+                        'shift': torch.zeros_like(states[l]['att']['shift'], dtype=self.head.weight.dtype),
+                        'att': torch.zeros_like(states[l]['att']['att']),
+                    },
+                    'ffn': {
+                        'shift': torch.zeros_like(states[l]['ffn']['shift'], dtype=self.head.weight.dtype),
+                    },
+                }
+                for l in range(self.n_layer)
+            ]
+            cg_saved_att_s = [
+                torch.empty((T, B, H, self.head_size, self.head_size), dtype=torch.float32, device=device)
+                for _ in range(self.n_layer)
+            ]
+            cg_saved_att_sh = [
+                torch.empty((B, T, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+            cg_saved_ffn_sh = [
+                torch.empty((B, T, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+            cg_logits = torch.empty((B, T, self.vocab_size), dtype=self.head.weight.dtype, device=device)
+            cg_hiddens = [
+                torch.empty((B, T, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+            cg_mac_kv, cg_mac_mask, cg_mac_active = self._alloc_cg_mac_bufs(B, device) if use_mac else ({}, None, None)
+            cg_ptr_ctx, cg_ptr_active, cg_prev1, cg_prev2 = self._alloc_cg_ptr_bufs(B, device) if use_ptr else (None, None, None, None)
+            ds_msh_m = getattr(self, "ds_msh", None)
+            cg_calm_cue = (
+                torch.zeros((B, T, ds_msh_m.d_cue), dtype=ds_msh_m.cue_proj.weight.dtype, device=device)
+                if ds_msh_m is not None else None
+            )
+            cg_rosa_pred = torch.zeros((B, T), dtype=torch.int64, device=device) if use_rosa else None
+            cg_rosa_len  = torch.zeros((B, T), dtype=torch.float32, device=device) if use_rosa else None
+            cg_rosa_occ  = torch.zeros((B, T), dtype=torch.float32, device=device) if use_rosa else None
+            cg_eng_ret   = torch.zeros((B, T, sym.engram.engram_dim), dtype=sym.engram.table.dtype, device=device) if use_engram else None
+            cg_eng_hit   = torch.zeros((B, T), dtype=torch.float32, device=device) if use_engram else None
+            cg_eng_wvec  = torch.empty((B, T, sym.engram.engram_dim), dtype=sym.engram.table.dtype, device=device) if use_engram else None
+
+            def _run_spec():
+                x = self.emb(cg_idx)
+                v_first = None
+                for l in range(self.n_layer):
+                    cue_l = cg_calm_cue if (ds_msh_m is not None and l in ds_msh_m.calm_layers) else None
+                    x, v_first, _ = self.blocks[l](x, cg_idx, v_first, state=cg_init_states[l], ds_msh=ds_msh_m, calm_cue=cue_l)
+                    if l == 1 and ds_msh_m is not None and cg_calm_cue is not None:
+                        cg_calm_cue.copy_(ds_msh_m.extract_layer1_cue(x))
+                    if l == 2:
+                        if use_rosa:
+                            x = sym.rosa.apply_gpu_from_bufs(x, cg_rosa_pred, cg_rosa_len, cg_rosa_occ)
+                        if use_engram:
+                            x, wvec = sym.engram.apply_gpu_from_bufs(x, cg_idx, cg_eng_ret, cg_eng_hit)
+                            cg_eng_wvec.copy_(wvec)
+                    if cg_mac_kv and (str(l) in self.mac_readouts):
+                        x_mac = self.mac_readouts[str(l)](x, precomputed_kv=cg_mac_kv[str(l)], mem_mask=cg_mac_mask, kv_has_null=True)
+                        x = x + cg_mac_active.to(dtype=x.dtype) * (x_mac - x)
+                    cg_hiddens[l].copy_(x)
+                x_out_s = self.ln_out(x)
+                lg_s = self.head(x_out_s)
+                if self.pointer_head is not None and cg_ptr_ctx is not None:
+                    ext_p = torch.cat([cg_prev2, cg_prev1, cg_idx], dim=1)
+                    p1_s = ext_p[:, 1:-1]
+                    p2_s = ext_p[:, :-2]
+                    lg_s = self.pointer_head(
+                        x_out_s, lg_s, cg_idx, p1_s, p2_s, self.emb,
+                        cg_ptr_ctx, active_scale=cg_ptr_active,
+                    )
+                cg_logits.copy_(lg_s)
+
+            for l in range(self.n_layer):
+                self.blocks[l].att._spec_out_states_buf = cg_saved_att_s[l]
+                self.blocks[l]._spec_att_sh_buf = cg_saved_att_sh[l]
+                self.blocks[l]._spec_ffn_sh_buf = cg_saved_ffn_sh[l]
+            try:
+                s = torch.cuda.Stream(device=device)
+                s.wait_stream(torch.cuda.current_stream(device=device))
+                with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=False):
+                    for _ in range(3):
+                        _run_spec()
+                    g_spec = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_spec):
+                        _run_spec()
+                torch.cuda.current_stream(device=device).wait_stream(s)
+            finally:
+                for l in range(self.n_layer):
+                    self.blocks[l].att._spec_out_states_buf = None
+                    self.blocks[l]._spec_att_sh_buf = None
+                    self.blocks[l]._spec_ffn_sh_buf = None
+
+            cache = {
+                'g_spec': g_spec, 'idx': cg_idx, 'init_states': cg_init_states,
+                'saved_att_s': cg_saved_att_s, 'saved_att_sh': cg_saved_att_sh, 'saved_ffn_sh': cg_saved_ffn_sh,
+                'calm_cue': cg_calm_cue, 'logits': cg_logits, 'hiddens': cg_hiddens,
+                'mac_kv': cg_mac_kv, 'mac_mask': cg_mac_mask, 'mac_active': cg_mac_active, 'mac_ver': -1,
+                'ptr_ctx': cg_ptr_ctx, 'ptr_active': cg_ptr_active, 'prev1': cg_prev1, 'prev2': cg_prev2,
+                'ptr_ver': -1, 'tail_ver': -1,
+                'rosa_pred': cg_rosa_pred, 'rosa_len': cg_rosa_len, 'rosa_occ': cg_rosa_occ,
+                'eng_ret': cg_eng_ret, 'eng_hit': cg_eng_hit, 'eng_wvec': cg_eng_wvec,
+            }
+            if not isinstance(self._cg_spec_cache, dict):
+                self._cg_spec_cache = {}
+            self._cg_spec_cache[cache_key] = cache
+
+        # Копируем стартовое состояние S_0 в статический вход графа
+        init_st = cache['init_states']
+        for l in range(self.n_layer):
+            init_st[l]['att']['shift'].copy_(states[l]['att']['shift'])
+            init_st[l]['att']['att'].copy_(states[l]['att']['att'])
+            init_st[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+
+        self._sync_mac_to_cg(cache, B)
+        self._sync_ptr_to_cg(cache, B)
+        cache['idx'].copy_(idx.clamp(0, self.vocab_size - 1))
+
+        if tok_cpu is None and (use_rosa or use_engram):
+            tok_cpu = idx.detach().to("cpu", dtype=torch.int64)
+
+        rosa_base_len = -1
+        if use_rosa:
+            rosa_base_len = sym.rosa.get_slot_token_len(0)
+            p_cpu, l_cpu, o_cpu, _ = sym.rosa.query_and_update_cpu(idx, chunk_tag=memory_bus.chunk_counter, tok_cpu=tok_cpu)
+            cache['rosa_pred'].copy_(p_cpu, non_blocking=True)
+            cache['rosa_len'].copy_(l_cpu, non_blocking=True)
+            cache['rosa_occ'].copy_(o_cpu, non_blocking=True)
+
+        eng_ctx = None
+        if use_engram:
+            ret_cpu, hit_cpu, eng_ctx = sym.engram.step_spec_cpu_read(tok_cpu)
+            cache['eng_ret'].copy_(ret_cpu, non_blocking=True)
+            cache['eng_hit'].copy_(hit_cpu, non_blocking=True)
+
+        cache['g_spec'].replay()
+
+        spec_ctx = {
+            "T": T,
+            "use_rosa": use_rosa,
+            "rosa_base_len": rosa_base_len,
+            "use_engram": use_engram,
+            "eng_ctx": eng_ctx,
+            "eng_wvec": cache['eng_wvec'],
+        }
+        return cache['logits'], cache['saved_att_s'], cache['saved_att_sh'], cache['saved_ffn_sh'], cache['hiddens'], spec_ctx
+
+    @torch.no_grad()
+    def commit_spec_verify(
+        self,
+        states: List[Dict[str, Any]],
+        saved_att_s: List[torch.Tensor],
+        saved_att_sh: List[torch.Tensor],
+        saved_ffn_sh: List[torch.Tensor],
+        spec_ctx: Dict[str, Any],
+        n_accepted: int,
+        accepted_toks: List[int],
+        memory_bus: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        """Фиксирует ровно n_accepted токенов (1..T_spec) в states, ROSA, Engram и Pointer tail."""
+        pos = max(0, min(int(spec_ctx["T"]) - 1, int(n_accepted) - 1))
+        for l in range(self.n_layer):
+            states[l]['att']['shift'].copy_(saved_att_sh[l][:, pos : pos + 1, :])
+            states[l]['att']['att'].copy_(saved_att_s[l][pos])
+            states[l]['ffn']['shift'].copy_(saved_ffn_sh[l][:, pos : pos + 1, :])
+
+        # Обновляем хвост PointerCopyHead (_last_tail_toks) для точного паритета с T=1
+        dev = states[0]['att']['att'].device
+        if self._last_tail_toks is None or self._last_tail_toks.shape[0] != 1:
+            prev_list = [-1, -1]
+        else:
+            prev_list = self._last_tail_toks[0].tolist()
+        tail2 = (prev_list + list(accepted_toks))[-2:]
+        self._last_tail_toks = torch.tensor([tail2], dtype=torch.long, device=dev)
+        self._tail_toks_version += 1
+
+        sym = getattr(memory_bus, "symbolic", None) if memory_bus is not None else None
+        if sym is not None:
+            if spec_ctx.get("use_rosa") and (pos + 1) < int(spec_ctx["T"]):
+                sym.rosa.trim_slot_to_len(0, int(spec_ctx["rosa_base_len"]) + (pos + 1))
+            if spec_ctx.get("use_engram") and spec_ctx.get("eng_ctx") is not None:
+                sym.engram.commit_spec_writes(spec_ctx["eng_ctx"], pos + 1, spec_ctx["eng_wvec"])
+        return states
+
+    def _forward_one_cuda_graph_unified(
+        self,
+        idx: torch.Tensor,
+        states: List[Dict[str, Any]],
+        memory_bus: Any,
+        return_layer_hiddens: bool = True,
+        tok_cpu: Optional[torch.Tensor] = None,
+    ):
+        """
+        Единый 24-слойный CUDA Graph для T=1 с ROSA + Engram + MAC + Pointer:
+          CPU pre-step (ROSA lookup + Engram C++ Bloom/read) -> non_blocking H2D ->
+          1x g_unified.replay() (0..2 -> ROSA/Engram GPU -> 3..23 -> MAC -> head -> Sparse Pointer) ->
+          enqueue Engram write (flush каждые 16 шагов в C++).
+        """
+        B = int(idx.shape[0])
+        att_dtype = states[0]['att']['att'].dtype
+        device = idx.device
+        sym = memory_bus.symbolic
+        use_rosa = bool(getattr(sym, "enable_rosa", False))
+        use_engram = bool(getattr(sym, "enable_engram", False))
+        use_mac = bool((self._active_mac_z is not None or self._active_mac_kv is not None) and len(self.mac_readouts) > 0)
+        use_ptr = bool(self._active_ptr_ctx is not None and self.pointer_head is not None)
+        cache_key = (B, device, att_dtype, use_mac, use_ptr, use_rosa, use_engram)
+        cache = self._cg_unified_cache.get(cache_key) if isinstance(self._cg_unified_cache, dict) else None
+
+        if cache is None:
+            cg_idx = torch.zeros((B, 1), dtype=torch.long, device=device)
+            cg_states = [
+                {
+                    'att': {
+                        'shift': torch.zeros_like(states[l]['att']['shift'], dtype=self.head.weight.dtype),
+                        'att': torch.zeros_like(states[l]['att']['att']),
+                    },
+                    'ffn': {
+                        'shift': torch.zeros_like(states[l]['ffn']['shift'], dtype=self.head.weight.dtype),
+                    },
+                }
+                for l in range(self.n_layer)
+            ]
+            cg_logits = torch.empty((B, 1, self.vocab_size), dtype=self.head.weight.dtype, device=device)
+            cg_hiddens = [
+                torch.empty((B, self.n_embd), dtype=self.head.weight.dtype, device=device)
+                for _ in range(self.n_layer)
+            ]
+            cg_mac_kv, cg_mac_mask, cg_mac_active = self._alloc_cg_mac_bufs(B, device) if use_mac else ({}, None, None)
+            cg_ptr_ctx, cg_ptr_active, cg_prev1, cg_prev2 = self._alloc_cg_ptr_bufs(B, device) if use_ptr else (None, None, None, None)
+            ds_msh_m = getattr(self, "ds_msh", None)
+            cg_calm_cue = (
+                torch.zeros((B, 1, ds_msh_m.d_cue), dtype=ds_msh_m.cue_proj.weight.dtype, device=device)
+                if ds_msh_m is not None else None
+            )
+
+            cg_rosa_pred = torch.zeros((B, 1), dtype=torch.int64, device=device) if use_rosa else None
+            cg_rosa_len  = torch.zeros((B, 1), dtype=torch.float32, device=device) if use_rosa else None
+            cg_rosa_occ  = torch.zeros((B, 1), dtype=torch.float32, device=device) if use_rosa else None
+            cg_eng_ret   = torch.zeros((B, 1, sym.engram.engram_dim), dtype=sym.engram.table.dtype, device=device) if use_engram else None
+            cg_eng_hit   = torch.zeros((B, 1), dtype=torch.float32, device=device) if use_engram else None
+            cg_eng_wvec  = torch.empty((B, 1, sym.engram.engram_dim), dtype=sym.engram.table.dtype, device=device) if use_engram else None
+
+            def _run_unified():
+                x = self.emb(cg_idx)
+                v_first = None
+                for l in range(self.n_layer):
+                    cue_l = cg_calm_cue if (ds_msh_m is not None and l in ds_msh_m.calm_layers) else None
+                    x, v_first, nst = self.blocks[l](x, cg_idx, v_first, state=cg_states[l], ds_msh=ds_msh_m, calm_cue=cue_l)
+                    cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
+                    if nst['att']['att'].data_ptr() != cg_states[l]['att']['att'].data_ptr():
+                        cg_states[l]['att']['att'].copy_(nst['att']['att'])
+                    cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
+                    if l == 1 and ds_msh_m is not None and cg_calm_cue is not None:
+                        cg_calm_cue.copy_(ds_msh_m.extract_layer1_cue(x))
+                    if l == 2:
+                        if use_rosa:
+                            x = sym.rosa.apply_gpu_from_bufs(x, cg_rosa_pred, cg_rosa_len, cg_rosa_occ)
+                        if use_engram:
+                            x, wvec = sym.engram.apply_gpu_from_bufs(x, cg_idx, cg_eng_ret, cg_eng_hit)
+                            cg_eng_wvec.copy_(wvec)
+                    if cg_mac_kv and (str(l) in self.mac_readouts):
+                        x_mac = self.mac_readouts[str(l)](x, precomputed_kv=cg_mac_kv[str(l)], mem_mask=cg_mac_mask, kv_has_null=True)
+                        x = x + cg_mac_active.to(dtype=x.dtype) * (x_mac - x)
+                    cg_hiddens[l].copy_(x[:, -1, :])
+                x_out_u = self.ln_out(x)
+                lg_u = self.head(x_out_u)
+                if self.pointer_head is not None and cg_ptr_ctx is not None:
+                    lg_u = self.pointer_head(
+                        x_out_u, lg_u, cg_idx, cg_prev1, cg_prev2, self.emb,
+                        cg_ptr_ctx, active_scale=cg_ptr_active,
+                    )
+                    cg_prev2.copy_(cg_prev1)
+                    cg_prev1.copy_(cg_idx)
+                cg_logits.copy_(lg_u)
+
+            for l in range(self.n_layer):
+                self.blocks[l].att._inplace_wkv = True
+            try:
+                s = torch.cuda.Stream(device=device)
+                s.wait_stream(torch.cuda.current_stream(device=device))
+                with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=False):
+                    for _ in range(3):
+                        _run_unified()
+                    g_unified = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_unified):
+                        _run_unified()
+                torch.cuda.current_stream(device=device).wait_stream(s)
+            finally:
+                for l in range(self.n_layer):
+                    self.blocks[l].att._inplace_wkv = False
+
+            for l in range(self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+
+            cache = {
+                'device': device, 'att_dtype': att_dtype, 'g_unified': g_unified,
+                'idx': cg_idx, 'states': cg_states, 'calm_cue': cg_calm_cue,
+                'logits': cg_logits, 'hiddens': cg_hiddens,
+                'mac_kv': cg_mac_kv, 'mac_mask': cg_mac_mask, 'mac_active': cg_mac_active, 'mac_ver': -1,
+                'ptr_ctx': cg_ptr_ctx, 'ptr_active': cg_ptr_active, 'prev1': cg_prev1, 'prev2': cg_prev2,
+                'ptr_ver': -1, 'tail_ver': -1,
+                'rosa_pred': cg_rosa_pred, 'rosa_len': cg_rosa_len, 'rosa_occ': cg_rosa_occ,
+                'eng_ret': cg_eng_ret, 'eng_hit': cg_eng_hit, 'eng_wvec': cg_eng_wvec,
+            }
+            if not isinstance(self._cg_unified_cache, dict):
+                self._cg_unified_cache = {}
+            self._cg_unified_cache[cache_key] = cache
+
+        cg_states = cache['states']
+        if states[0]['att']['att'].data_ptr() != cg_states[0]['att']['att'].data_ptr():
+            for l in range(self.n_layer):
+                cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
+                cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
+                cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
+
+        self._sync_mac_to_cg(cache, B)
+        self._sync_ptr_to_cg(cache, B)
+        cache['idx'].copy_(idx.clamp(0, self.vocab_size - 1))
+
+        if tok_cpu is None and (use_rosa or use_engram):
+            tok_cpu = idx.detach().to("cpu", dtype=torch.int64)
+
+        do_prof = bool(getattr(sym, "enable_profile", False))
+        if do_prof:
+            import time as _tm
+            sym.prof_calls += 1
+
+        if use_rosa:
+            t_r0 = _tm.perf_counter() if do_prof else 0.0
+            p_cpu, l_cpu, o_cpu, _ = sym.rosa.query_and_update_cpu(idx, chunk_tag=memory_bus.chunk_counter, tok_cpu=tok_cpu)
+            cache['rosa_pred'].copy_(p_cpu, non_blocking=True)
+            cache['rosa_len'].copy_(l_cpu, non_blocking=True)
+            cache['rosa_occ'].copy_(o_cpu, non_blocking=True)
+            if do_prof:
+                sym.prof_rosa_sec += _tm.perf_counter() - t_r0
+
+        eng_pending = None
+        if use_engram:
+            t_e0 = _tm.perf_counter() if do_prof else 0.0
+            ret_cpu, hit_cpu, sp_cpu, bp_cpu, vt0_cpu = sym.engram.step_t1_cpu_read(tok_cpu, use_cuda=True)
+            cache['eng_ret'].copy_(ret_cpu, non_blocking=True)
+            cache['eng_hit'].copy_(hit_cpu, non_blocking=True)
+            eng_pending = (sp_cpu, bp_cpu, vt0_cpu)
+            if do_prof:
+                sym.prof_engram_sec += _tm.perf_counter() - t_e0
+
+        cache['g_unified'].replay()
+
+        if use_ptr:
+            if self._last_tail_toks is None or self._last_tail_toks.shape[0] != B:
+                self._last_tail_toks = torch.cat([cache['prev2'], cache['prev1']], dim=1)
+            else:
+                self._last_tail_toks[:, 0:1].copy_(cache['prev2'])
+                self._last_tail_toks[:, 1:2].copy_(cache['prev1'])
+            self._tail_toks_version += 1
+            cache['tail_ver'] = self._tail_toks_version
+
+        if use_engram and eng_pending is not None:
+            t_e1 = _tm.perf_counter() if do_prof else 0.0
+            sym.engram.step_t1_enqueue_write(eng_pending[0], eng_pending[1], eng_pending[2], cache['eng_wvec'])
+            if do_prof:
+                sym.prof_engram_sec += _tm.perf_counter() - t_e1
+
         return cache['logits'], cg_states, None, None, (cache['hiddens'] if return_layer_hiddens else [])
 
     def _forward_one_cuda_graph_split(
@@ -1454,16 +2266,19 @@ class RWKV7aLM(nn.Module):
         idx: torch.Tensor,
         states: List[Dict[str, Any]],
         symbolic_contour: Any,
-        return_layer_hiddens: bool = True
+        return_layer_hiddens: bool = True,
+        tok_cpu: Optional[torch.Tensor] = None,
     ):
         """
-        Двухсегментный CUDA Graph для пошагового инференса (B=1, T=1) с включённой памятью:
-          Граф 1: слои 0..2 -> символьный контур (ROSA+Engram) -> Граф 2: слои 3..23 + head.
+        Полный двухсегментный CUDA Graph для пошагового инференса (произвольный B, T=1):
+          g_early: emb + слои 0..2 -> symbolic_contour -> g_deep: слои 3..23 + head.
         """
         B = int(idx.shape[0])
         att_dtype = states[0]['att']['att'].dtype
         device = idx.device
-        cache_key = (B, device, att_dtype)
+        use_mac = bool((self._active_mac_z is not None or self._active_mac_kv is not None) and len(self.mac_readouts) > 0)
+        use_ptr = bool(self._active_ptr_ctx is not None and self.pointer_head is not None)
+        cache_key = (B, device, att_dtype, use_mac, use_ptr)
         cache = self._cg_split_cache.get(cache_key) if isinstance(self._cg_split_cache, dict) else None
 
         if cache is None:
@@ -1471,15 +2286,16 @@ class RWKV7aLM(nn.Module):
             cg_states = [
                 {
                     'att': {
-                        'shift': torch.zeros_like(states[l]['att']['shift']),
+                        'shift': torch.zeros_like(states[l]['att']['shift'], dtype=self.head.weight.dtype),
                         'att': torch.zeros_like(states[l]['att']['att']),
                     },
                     'ffn': {
-                        'shift': torch.zeros_like(states[l]['ffn']['shift']),
+                        'shift': torch.zeros_like(states[l]['ffn']['shift'], dtype=self.head.weight.dtype),
                     },
                 }
                 for l in range(self.n_layer)
             ]
+            cg_x_early = torch.empty((B, 1, self.n_embd), dtype=self.head.weight.dtype, device=device)
             cg_x_mid = torch.empty((B, 1, self.n_embd), dtype=self.head.weight.dtype, device=device)
             cg_v_first = torch.empty((B, 1, self.n_embd), dtype=self.head.weight.dtype, device=device)
             cg_logits = torch.empty((B, 1, self.vocab_size), dtype=self.head.weight.dtype, device=device)
@@ -1488,42 +2304,103 @@ class RWKV7aLM(nn.Module):
                 for _ in range(self.n_layer)
             ]
 
+            cg_mac_kv, cg_mac_mask, cg_mac_active = self._alloc_cg_mac_bufs(B, device)
+            cg_ptr_ctx, cg_ptr_active, cg_prev1, cg_prev2 = self._alloc_cg_ptr_bufs(B, device)
+            ds_msh_m = getattr(self, "ds_msh", None)
+            cg_calm_cue = (
+                torch.zeros((B, 1, ds_msh_m.d_cue), dtype=ds_msh_m.cue_proj.weight.dtype, device=device)
+                if ds_msh_m is not None else None
+            )
+
+            def _run_early():
+                x = self.emb(cg_idx)
+                v_first = None
+                for l in range(3):
+                    cue_l = cg_calm_cue if (ds_msh_m is not None and l in ds_msh_m.calm_layers) else None
+                    x, v_first, nst = self.blocks[l](x, cg_idx, v_first, state=cg_states[l], ds_msh=ds_msh_m, calm_cue=cue_l)
+                    cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
+                    if nst['att']['att'].data_ptr() != cg_states[l]['att']['att'].data_ptr():
+                        cg_states[l]['att']['att'].copy_(nst['att']['att'])
+                    cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
+                    if l == 1 and ds_msh_m is not None and cg_calm_cue is not None:
+                        cg_calm_cue.copy_(ds_msh_m.extract_layer1_cue(x))
+                    cg_hiddens[l].copy_(x[:, -1, :])
+                cg_x_early.copy_(x)
+                cg_v_first.copy_(v_first)
+
             def _run_deep():
                 x = cg_x_mid
                 v_first = cg_v_first
                 for l in range(3, self.n_layer):
-                    x, v_first, nst = self.blocks[l](x, cg_idx, v_first, state=cg_states[l])
+                    cue_l = cg_calm_cue if (ds_msh_m is not None and l in ds_msh_m.calm_layers) else None
+                    x, v_first, nst = self.blocks[l](x, cg_idx, v_first, state=cg_states[l], ds_msh=ds_msh_m, calm_cue=cue_l)
                     cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
-                    cg_states[l]['att']['att'].copy_(nst['att']['att'])
+                    if nst['att']['att'].data_ptr() != cg_states[l]['att']['att'].data_ptr():
+                        cg_states[l]['att']['att'].copy_(nst['att']['att'])
                     cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
+                    if cg_mac_kv and (str(l) in self.mac_readouts):
+                        x_mac = self.mac_readouts[str(l)](x, precomputed_kv=cg_mac_kv[str(l)], mem_mask=cg_mac_mask, kv_has_null=True)
+                        x = x + cg_mac_active.to(dtype=x.dtype) * (x_mac - x)
                     cg_hiddens[l].copy_(x[:, -1, :])
-                cg_logits.copy_(self.head(self.ln_out(x)))
+                x_out_d = self.ln_out(x)
+                lg_d = self.head(x_out_d)
+                if self.pointer_head is not None and cg_ptr_ctx is not None:
+                    lg_d = self.pointer_head(
+                        x_out_d, lg_d, cg_idx, cg_prev1, cg_prev2, self.emb,
+                        cg_ptr_ctx, active_scale=cg_ptr_active,
+                    )
+                    cg_prev2.copy_(cg_prev1)
+                    cg_prev1.copy_(cg_idx)
+                cg_logits.copy_(lg_d)
 
-            s = torch.cuda.Stream(device=device)
-            s.wait_stream(torch.cuda.current_stream(device=device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    _run_deep()
-                g_deep = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_deep):
-                    _run_deep()
+            for l in range(self.n_layer):
+                self.blocks[l].att._inplace_wkv = True
+            try:
+                s = torch.cuda.Stream(device=device)
+                s.wait_stream(torch.cuda.current_stream(device=device))
+                with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=False):
+                    for _ in range(3):
+                        _run_early()
+                        cg_x_mid.copy_(cg_x_early)
+                        _run_deep()
+                    g_early = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_early):
+                        _run_early()
+                    g_deep = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_deep):
+                        _run_deep()
+                torch.cuda.current_stream(device=device).wait_stream(s)
+            finally:
+                for l in range(self.n_layer):
+                    self.blocks[l].att._inplace_wkv = False
 
-            torch.cuda.current_stream(device=device).wait_stream(s)
-            # Восстанавливаем входные states после прогревочных прогонов захвата
-            for l in range(3, self.n_layer):
+            for l in range(self.n_layer):
                 cg_states[l]['att']['shift'].copy_(states[l]['att']['shift'])
                 cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
                 cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
             cache = {
                 'device': device,
                 'att_dtype': att_dtype,
+                'g_early': g_early,
                 'g_deep': g_deep,
                 'idx': cg_idx,
                 'states': cg_states,
+                'x_early': cg_x_early,
                 'x_mid': cg_x_mid,
                 'v_first': cg_v_first,
+                'calm_cue': cg_calm_cue,
                 'logits': cg_logits,
                 'hiddens': cg_hiddens,
+                'mac_kv': cg_mac_kv,
+                'mac_mask': cg_mac_mask,
+                'mac_active': cg_mac_active,
+                'mac_ver': -1,
+                'ptr_ctx': cg_ptr_ctx,
+                'ptr_active': cg_ptr_active,
+                'prev1': cg_prev1,
+                'prev2': cg_prev2,
+                'ptr_ver': -1,
+                'tail_ver': -1,
             }
             if not isinstance(self._cg_split_cache, dict):
                 self._cg_split_cache = {}
@@ -1536,20 +2413,16 @@ class RWKV7aLM(nn.Module):
                 cg_states[l]['att']['att'].copy_(states[l]['att']['att'])
                 cg_states[l]['ffn']['shift'].copy_(states[l]['ffn']['shift'])
 
-        cache['idx'].copy_(idx)
-        # Слои 0..2 в eager (без второго CUDA Graph), затем symbolic_contour, затем один g_deep (3..23 + head)
-        x = self.emb(cache['idx'])
-        v_first = None
-        for l in range(3):
-            x, v_first, nst = self.blocks[l](x, cache['idx'], v_first, state=cg_states[l])
-            cg_states[l]['att']['shift'].copy_(nst['att']['shift'])
-            cg_states[l]['att']['att'].copy_(nst['att']['att'])
-            cg_states[l]['ffn']['shift'].copy_(nst['ffn']['shift'])
-            cache['hiddens'][l].copy_(x[:, -1, :])
-
-        x_sym = symbolic_contour(x, cache['idx'])
+        self._sync_mac_to_cg(cache, B)
+        self._sync_ptr_to_cg(cache, B)
+        cache['idx'].copy_(idx.clamp(0, self.vocab_size - 1))
+        cache['g_early'].replay()
+        try:
+            x_sym = symbolic_contour(cache['x_early'], cache['idx'], tok_cpu=tok_cpu)
+        except TypeError:
+            x_sym = symbolic_contour(cache['x_early'], cache['idx'])
         cache['x_mid'].copy_(x_sym)
-        cache['v_first'].copy_(v_first)
+        cache['hiddens'][2].copy_(cache['x_mid'][:, -1, :])
         cache['g_deep'].replay()
         return cache['logits'], cg_states, None, None, (cache['hiddens'] if return_layer_hiddens else [])
 
@@ -1562,6 +2435,8 @@ class RWKV7aLM(nn.Module):
         return_layer_hiddens: bool = True,
         symbolic_contour: Optional[Any] = None,
         compute_logits: bool = True,
+        last_token_only: bool = False,
+        tok_cpu: Optional[torch.Tensor] = None,
     ) -> Tuple[Optional[torch.Tensor], List[Dict[str, Any]], Optional[torch.Tensor], torch.Tensor, List[torch.Tensor]]:
         raw_idx = idx if inputs_embeds is None else None
         if inputs_embeds is not None:
@@ -1571,6 +2446,7 @@ class RWKV7aLM(nn.Module):
             idx = dummy_idx
         else:
             B, T = idx.shape
+            idx = idx.clamp(0, self.vocab_size - 1)
             x = self.emb(idx)
 
         if states is None:
@@ -1578,7 +2454,19 @@ class RWKV7aLM(nn.Module):
 
         next_states = []
         layer_hiddens = []
+        chunk_means = []
+        token_hiddens = []
+        collect_means = bool(getattr(self, "_collect_chunk_means", False))
+        capture_tok = bool(getattr(self, "_capture_token_hiddens", False)) and (T > 1)
+        capture_layers = set(getattr(self, "_capture_token_layers", (2, 8, 15, 22)))
         v_first = None
+        calm_cue = None
+        ds_msh_mod = getattr(self, "ds_msh", None)
+        mac_mods = getattr(self, "mac_readouts", None)
+        mac_z = getattr(self, "_active_mac_z", None)
+        mac_mask = getattr(self, "_active_mac_mask", None)
+        mac_kv = getattr(self, "_active_mac_kv", None)
+        mac_scale = getattr(self, "_active_mac_scale", None)
         ckpt_stride = max(1, int(getattr(self, "ckpt_stride", 1)))
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
 
@@ -1588,37 +2476,99 @@ class RWKV7aLM(nn.Module):
                 a_shift = st_i['att']['shift'] if st_i is not None else None
                 a_state = st_i['att']['att'] if st_i is not None else None
                 f_shift = st_i['ffn']['shift'] if st_i is not None else None
+                cue_i = calm_cue if (ds_msh_mod is not None and i in ds_msh_mod.calm_layers) else None
                 needs_grad = (
                     x.requires_grad
                     or (v_first is not None and v_first.requires_grad)
                     or (a_state is not None and a_state.requires_grad)
+                    or (cue_i is not None and cue_i.requires_grad)
                 )
                 if needs_grad:
-                    def _ckpt_block(x_in, idx_in, v_in, as_in, ast_in, fs_in, blk=block):
+                    def _ckpt_block(x_in, idx_in, v_in, as_in, ast_in, fs_in, cue_in, blk=block, dm=ds_msh_mod):
                         st_arg = {'att': {'shift': as_in, 'att': ast_in}, 'ffn': {'shift': fs_in}} if as_in is not None else None
-                        ox, ov, nst = blk(x_in, idx_in, v_in, state=st_arg)
+                        ox, ov, nst = blk(x_in, idx_in, v_in, state=st_arg, ds_msh=dm, calm_cue=cue_in)
                         return ox, ov, nst['att']['shift'], nst['att']['att'], nst['ffn']['shift']
 
                     x, v_first, n_as, n_ast, n_fs = cp.checkpoint(
-                        _ckpt_block, x, idx, v_first, a_shift, a_state, f_shift, use_reentrant=False
+                        _ckpt_block, x, idx, v_first, a_shift, a_state, f_shift, cue_i, use_reentrant=False
                     )
                     next_state = {'att': {'shift': n_as, 'att': n_ast}, 'ffn': {'shift': n_fs}}
                 else:
-                    x, v_first, next_state = block(x, idx, v_first, state=st_i)
+                    x, v_first, next_state = block(x, idx, v_first, state=st_i, ds_msh=ds_msh_mod, calm_cue=cue_i)
             else:
-                x, v_first, next_state = block(x, idx, v_first, state=st_i)
+                cue_i = calm_cue if (ds_msh_mod is not None and i in ds_msh_mod.calm_layers) else None
+                x, v_first, next_state = block(x, idx, v_first, state=st_i, ds_msh=ds_msh_mod, calm_cue=cue_i)
 
             next_states.append(next_state)
+            if i == 1 and ds_msh_mod is not None:
+                calm_cue = ds_msh_mod.extract_layer1_cue(x)
             if i == 2 and symbolic_contour is not None and raw_idx is not None:
-                x = symbolic_contour(x, raw_idx)
+                try:
+                    x = symbolic_contour(x, raw_idx, tok_cpu=tok_cpu)
+                except TypeError:
+                    x = symbolic_contour(x, raw_idx)
+            if mac_mods is not None and (str(i) in mac_mods) and (mac_z is not None or mac_kv is not None):
+                kv_i = mac_kv.get(str(i)) if mac_kv is not None else None
+                x_mac = mac_mods[str(i)](x, z_mem=mac_z, precomputed_kv=kv_i, mem_mask=mac_mask, kv_has_null=bool(kv_i is not None and getattr(self, "_active_mac_kv_has_null", False)))
+                if mac_scale is not None:
+                    x = x + mac_scale.to(dtype=x.dtype) * (x_mac - x)
+                else:
+                    x = x_mac
             if getattr(self, "_gate_layer_idx", None) == i:
                 self._last_gate_hidden = x
+            if capture_tok and (i in capture_layers):
+                token_hiddens.append(x)
             if return_layer_hiddens:
                 # Извлекаем скрытое состояние последнего токена чанка h_l^(c) in R^[B, 2048]
                 layer_hiddens.append(x[:, -1, :])
+                if collect_means:
+                    chunk_means.append(x.mean(dim=1))
 
+        if collect_means:
+            self._last_chunk_means = chunk_means
+        if capture_tok:
+            self._last_token_hiddens = token_hiddens
         x_out = self.ln_out(x)
-        logits = self.head(x_out) if (compute_logits or targets is not None) else None
+        if targets is not None:
+            logits = self.head(x_out)
+        elif compute_logits:
+            logits = self.head(x_out[:, -1:, :]) if last_token_only else self.head(x_out)
+        else:
+            logits = None
+
+        ph = getattr(self, "pointer_head", None)
+        in_cg = (self._cg_prev1_ref is not None)
+        if raw_idx is not None:
+            if in_cg:
+                p1_toks = self._cg_prev1_ref
+                p2_toks = self._cg_prev2_ref
+            else:
+                prev_tail = self._last_tail_toks
+                if prev_tail is None or prev_tail.shape[0] != B or prev_tail.device != raw_idx.device:
+                    prev_tail = torch.full((B, 2), -1, dtype=torch.long, device=raw_idx.device)
+                ext_toks = torch.cat([prev_tail, raw_idx], dim=1)
+                p1_toks = ext_toks[:, 1:-1]
+                p2_toks = ext_toks[:, :-2]
+                self._last_tail_toks = ext_toks[:, -2:].detach().clone()
+                self._tail_toks_version += 1
+
+            if logits is not None and ph is not None:
+                if self._active_ptr_ctx is not None:
+                    if last_token_only and targets is None:
+                        logits = ph(
+                            x_out[:, -1:, :], logits, raw_idx[:, -1:], p1_toks[:, -1:], p2_toks[:, -1:],
+                            self.emb, self._active_ptr_ctx, active_scale=self._active_ptr_scale,
+                        )
+                    else:
+                        logits = ph(
+                            x_out, logits, raw_idx, p1_toks, p2_toks,
+                            self.emb, self._active_ptr_ctx, active_scale=self._active_ptr_scale,
+                        )
+                elif ph.is_recording_traces():
+                    ph.record_empty_trace()
+            if in_cg:
+                self._cg_prev2_ref.copy_(self._cg_prev1_ref)
+                self._cg_prev1_ref.copy_(raw_idx)
 
         loss = None
         if targets is not None:
@@ -1892,6 +2842,22 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         arith_d_latent: int = 128,
         arith_d_attn: int = 256,
         arith_gate_threshold: float = 0.5,
+        enable_ukb_v2: bool = False,
+        ukb_m_slots: int = 8,
+        ukb_k_soft: int = 16,
+        ukb_k_resp: int = 8,
+        ukb_sane_a: float = 3.0,
+        ukb_z_groups: int = 8,
+        probe_head_groups: int = 4,
+        enable_kalmanet: bool = False,
+        enable_virtual_wkv: bool = False,
+        enable_mac_readout: bool = True,
+        enable_ds_msh: bool = True,
+        enable_vcro: bool = True,
+        enable_pointer_copy: bool = True,
+        vcro_top_k: int = 2,
+        mac_layers: Tuple[int, ...] = (15, 22),
+        k_virt: int = 16,
     ):
         super().__init__()
         self.n_layer = n_layer
@@ -1916,10 +2882,12 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         # 3. Адаптеры интерфейса
         init_scale = self.knowledge_bank.get_embed_tokens_norm()
         self.memory_probes = DynamicMemoryProbes(
-            n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, n_probes=n_probes, hidden_size=hidden_size
+            n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, n_probes=n_probes,
+            hidden_size=hidden_size, n_head_groups=probe_head_groups,
         )
         self.query_proj = FactorizedQueryProjection(
-            n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, n_probes=n_probes, d_attn=d_attn
+            n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, n_probes=n_probes,
+            d_attn=d_attn, z_groups=(ukb_z_groups if enable_ukb_v2 else 1),
         )
         self.perceiver = PerceiverSoftPromptAggregator(
             n_layer=n_layer, n_probes=n_probes, in_dim=hidden_size, d_proj=d_attn,
@@ -1940,14 +2908,17 @@ class HybridRWKV7KnowledgeBank(nn.Module):
                 hidden_size=hidden_size,
                 d_attn=d_attn,
                 target_layers=mem_layers,
+                enable_kalmanet=enable_kalmanet,
+                enable_vcro=enable_vcro,
+                vcro_top_k=vcro_top_k,
             )
-            self.memory_bus.symbolic.rosa.set_frozen_embed(self.rwkv.emb)
+            self.memory_bus.set_frozen_embed(self.rwkv.emb)
         else:
             self.memory_bus = None
 
         self.enable_arith_module = enable_arith_module
         self.arith_gate_threshold = arith_gate_threshold
-        from src.arith_module import ArithmeticStateModule
+        from legacy.arith_module import ArithmeticStateModule
         arith_reinj = LowRankStateReinjection(
             n_layer=n_layer,
             n_heads=n_heads,
@@ -1978,6 +2949,63 @@ class HybridRWKV7KnowledgeBank(nn.Module):
             hidden_size=hidden_size,
         )
 
+        self.enable_ukb_v2 = bool(enable_ukb_v2)
+        self.enable_virtual_wkv = bool(enable_virtual_wkv)
+        self.enable_mac_readout = bool(enable_mac_readout)
+        self.enable_ds_msh = bool(enable_ds_msh)
+        if self.enable_mac_readout:
+            from src.memory.mac_readout import MACResidualReadout
+            n_mac_h = 12 if (d_attn % 12 == 0) else 8
+            for ml in mac_layers:
+                if 0 <= int(ml) < n_layer:
+                    self.rwkv.mac_readouts[str(int(ml))] = MACResidualReadout(
+                        hidden_size=hidden_size, d_bus=d_attn, num_heads=n_mac_h
+                    )
+        if self.enable_ds_msh:
+            from src.memory.ds_msh_calm import DSMSHCalmModule
+            self.rwkv.ds_msh = DSMSHCalmModule(
+                n_layer=n_layer, n_heads=n_heads, head_dim=head_dim, hidden_size=hidden_size
+            )
+        self.enable_pointer_copy = bool(enable_pointer_copy and enable_vcro)
+        if self.enable_pointer_copy:
+            from src.memory.pointer_copy import PointerCopyHead
+            self.rwkv.pointer_head = PointerCopyHead(
+                hidden_size=hidden_size, d_bus=d_attn, d_ptr=512, n_heads=8
+            )
+        if self.enable_ukb_v2:
+            from src.knowledge_bus import UniversalKnowledgeBus, K2HorizonPlugin
+            self.rwkv._collect_chunk_means = True
+            self.rwkv._capture_token_hiddens = (self.enable_virtual_wkv or self.enable_mac_readout)
+            self.ukb = UniversalKnowledgeBus(
+                memory_probes=self.memory_probes,
+                query_proj=self.query_proj,
+                n_layer=n_layer,
+                n_heads=n_heads,
+                head_dim=head_dim,
+                hidden_size=hidden_size,
+                d_bus=d_attn,
+                m_slots=ukb_m_slots,
+                k_resp=ukb_k_resp,
+                rank=rank,
+                sane_a=ukb_sane_a,
+                z_groups=ukb_z_groups,
+                enable_virtual_wkv=self.enable_virtual_wkv,
+                enable_mac_readout=self.enable_mac_readout,
+                k_virt=k_virt,
+            )
+            k2_plugin = K2HorizonPlugin(
+                knowledge_bank=self.knowledge_bank,
+                d_bus=d_attn,
+                m_slots=ukb_m_slots,
+                k_soft=ukb_k_soft,
+                k_resp=ukb_k_resp,
+                d_llm=d_llm,
+                init_scale=init_scale,
+            )
+            self.ukb.register_plugin(k2_plugin)
+        else:
+            self.ukb = None
+
     def apply_arithmetic_step(
         self,
         current_states: List[Dict[str, Any]],
@@ -1986,7 +3014,7 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         override_trigger_mask: Optional[torch.Tensor] = None,
         recent_embeds: Optional[torch.Tensor] = None,
     ) -> Tuple[List[Dict[str, Any]], List[torch.Tensor], Optional[torch.Tensor]]:
-        from src.arith_module import OP_NOP
+        from legacy.arith_module import OP_NOP
         orig_dtype = current_states[0]['att']['att'].dtype
         probes_mod = getattr(self.arith_module, "arith_probes", self.memory_probes)
         probe_dtype = probes_mod.p_base.dtype
@@ -2188,7 +3216,12 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         disable_knowledge_bank: bool = False,
         shuffle_bank: bool = False,
         last_entropy: float = 0.0,
-        disable_memory_bus: bool = False
+        disable_memory_bus: bool = False,
+        q_valid_mask: Optional[torch.Tensor] = None,
+        query_tok_cpu: Optional[torch.Tensor] = None,
+        chunk_tok_cpu: Optional[torch.Tensor] = None,
+        skip_vcro_append: bool = False,
+        write_only: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[torch.Tensor]]:
         """
         Блочное извлечение знаний из K2-Horizon и инжекция в матрицы состояний RWKV-7:
@@ -2201,6 +3234,46 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         """
         B = layer_hiddens[0].shape[0]
         use_memory = (self.memory_bus is not None) and (not disable_memory_bus)
+
+        if getattr(self, "ukb", None) is not None:
+            chunk_means = getattr(self.rwkv, "_last_chunk_means", None)
+            if chunk_means is not None and (len(chunk_means) != len(layer_hiddens) or chunk_means[0].shape[0] != B):
+                chunk_means = None
+            tok_h = getattr(self.rwkv, "_last_token_hiddens", None)
+            self.rwkv._last_token_hiddens = None
+            if tok_h is not None and (len(tok_h) == 0 or tok_h[0].shape[0] != B):
+                tok_h = None
+            out_st, d_list = self.ukb.forward_chunk(
+                current_states=current_states,
+                layer_hiddens=layer_hiddens,
+                chunk_means=chunk_means,
+                disable_plugins=disable_knowledge_bank,
+                shuffle_bank=shuffle_bank,
+                modality_dropout=modality_dropout,
+                last_entropy=last_entropy,
+                memory_bus=self.memory_bus,
+                disable_memory_bus=disable_memory_bus,
+                token_hiddens=tok_h,
+                rwkv_blocks=self.rwkv.blocks,
+                q_valid_mask=q_valid_mask,
+                query_tok_cpu=query_tok_cpu,
+                chunk_tok_cpu=chunk_tok_cpu,
+                skip_vcro_append=skip_vcro_append,
+                write_only=write_only,
+            )
+            if getattr(self, "enable_mac_readout", False) and (not write_only):
+                mc = getattr(self.ukb, "last_mac_context", None)
+                if mc is not None:
+                    self.rwkv.set_mac_context(mc[0], mc[1], precompute_kv=(not self.training))
+                else:
+                    self.rwkv.set_mac_context(None, None)
+            if getattr(self, "enable_pointer_copy", False) and (not write_only):
+                pr = getattr(self.ukb, "last_ptr_raw", None)
+                if pr is not None:
+                    self.rwkv.set_pointer_context(pr[0], pr[1], pr[2])
+                else:
+                    self.rwkv.set_pointer_context(None, None, None)
+            return out_st, d_list
 
         # Контрольный бейзлайн (Ablation: Delta S = 0, когда выключены и банк, и шина памяти)
         if disable_knowledge_bank and not use_memory:
@@ -2287,6 +3360,10 @@ class HybridRWKV7KnowledgeBank(nn.Module):
         chunk_trigger_events: Optional[List[Optional[Dict[int, Dict[str, torch.Tensor]]]]] = None,
         return_arith_losses: bool = False,
         detach_chunk_boundary: bool = False,
+        q_valid_masks: Optional[List[Optional[torch.Tensor]]] = None,
+        query_toks_cpu: Optional[List[Optional[torch.Tensor]]] = None,
+        force_read_boundary: Optional[int] = None,
+        skip_vcro_append_from: Optional[int] = None,
     ):
         """
         Почанковая эволюция окна TBPTT (Truncated Backpropagation Through Time).
@@ -2308,6 +3385,9 @@ class HybridRWKV7KnowledgeBank(nn.Module):
                 self.memory_bus.reset_slots(reset_mask)
             elif reset_memory_bus:
                 self.memory_bus.reset_session()
+                self.rwkv.clear_mac_context()
+        if reset_memory_bus:
+            self.rwkv.clear_mac_context()
 
         # 2. Инициализация или перенос рекуррентных состояний RWKV-7
         if initial_states is None:
@@ -2370,8 +3450,13 @@ class HybridRWKV7KnowledgeBank(nn.Module):
             prev_tail_ids = chunk_idx[:, -win_len:].detach()
             chunk_logits.append(logits_c)
 
-            # 3. Обновление состояния на границе чанка c -> c+1 через K2-Horizon и шину памяти
-            if c_idx < num_chunks - 1:
+            # 3. Обновление состояния и MAC-контекста на границе чанка (включая force_read_boundary)
+            do_boundary = (c_idx <= force_read_boundary) if (force_read_boundary is not None) else (c_idx < num_chunks - 1)
+            if do_boundary:
+                qv_c = q_valid_masks[c_idx] if (q_valid_masks is not None and c_idx < len(q_valid_masks)) else None
+                qt_c = query_toks_cpu[c_idx] if (query_toks_cpu is not None and c_idx < len(query_toks_cpu)) else None
+                ct_c = chunk_idx.detach().to("cpu", dtype=torch.int64)
+                skip_v_app = (skip_vcro_append_from is not None and c_idx >= skip_vcro_append_from)
                 current_s_list = [s['att']['att'] for s in states]
                 all_current_states.append(current_s_list)
                 last_entropy = 0.0
@@ -2392,6 +3477,10 @@ class HybridRWKV7KnowledgeBank(nn.Module):
                             shuffle_bank=shuffle_bank,
                             last_entropy=last_entropy,
                             disable_memory_bus=disable_memory_bus,
+                            q_valid_mask=qv_c,
+                            query_tok_cpu=qt_c,
+                            chunk_tok_cpu=ct_c,
+                            skip_vcro_append=skip_v_app,
                         )
                         states = [
                             {
@@ -2409,6 +3498,10 @@ class HybridRWKV7KnowledgeBank(nn.Module):
                         shuffle_bank=shuffle_bank,
                         last_entropy=last_entropy,
                         disable_memory_bus=disable_memory_bus,
+                        q_valid_mask=qv_c,
+                        query_tok_cpu=qt_c,
+                        chunk_tok_cpu=ct_c,
+                        skip_vcro_append=skip_v_app,
                     )
 
                 all_delta_states.append(delta_states)

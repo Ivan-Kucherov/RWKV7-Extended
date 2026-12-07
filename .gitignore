@@ -72,3 +72,16 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Archive & temporary code dumps
+_archive/
+code.txt
+cuda.txt
+inference_context_bundle.txt
+
+# Third-party reference repositories
+RWKV-PEFT-main/
+rosa_soft-main/
+Engram-main/
+
+

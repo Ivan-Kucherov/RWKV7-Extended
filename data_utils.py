@@ -1,3 +1,4 @@
+# data_utils.py
 # Модуль подготовки данных и токенизации для гибридной системы RWKV-7 + K2-Horizon
 import os
 import glob

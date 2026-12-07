@@ -1,3 +1,5 @@
+# tests\debug_rwkv_generation.py
+# debug_rwkv_generation.py
 # -*- coding: utf-8 -*-
 import os
 import torch

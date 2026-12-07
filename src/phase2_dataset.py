@@ -1,3 +1,5 @@
+# src\phase2_dataset.py
+# phase2_dataset.py
 # =============================================================================
 # ДАТАСЕТ ФАЗЫ 2: NUMINAMATH-COT ДЛЯ TRUNCATED BPTT (4 ЧАНКА ПО 128 ТОКЕНОВ)
 # =============================================================================
@@ -166,11 +168,21 @@ class NuminaMathContinuousStreamDataset(IterableDataset):
         train_arith: bool = False,
         arith_aug_prob: float = 0.65,
         no_think_prob: float = 0.5,
+        drill_data_dir: Optional[str] = None,
+        drill_ratio: float = 0.0,
     ):
         super().__init__()
         self.files = sorted(glob.glob(os.path.join(data_dir, "train-*.parquet")))
         if not self.files:
             raise FileNotFoundError(f"Не найдены train-*.parquet в {data_dir}")
+        self.drill_ratio = max(0.0, min(1.0, float(drill_ratio)))
+        self.drill_files = (
+            sorted(glob.glob(os.path.join(drill_data_dir, "train-*.parquet")))
+            if (drill_data_dir and os.path.isdir(drill_data_dir) and self.drill_ratio > 0.0)
+            else []
+        )
+        if self.drill_files:
+            print(f"[NuminaStream] По-эпизодный микс: {len(self.files)} осн. файлов + {len(self.drill_files)} Math Drill (ratio={self.drill_ratio:.2f})")
         self.tokenizer = tokenizer
         self.batch_size = max(1, int(batch_size))
         self.window_len = int(window_len)
@@ -204,9 +216,24 @@ class NuminaMathContinuousStreamDataset(IterableDataset):
             i += 1
         return text[pos:i] if depth == 0 else None
 
+    def _iter_drill_pairs(self, seed_val: int):
+        rng_d = random.Random(seed_val)
+        while True:
+            fl = list(self.drill_files)
+            rng_d.shuffle(fl)
+            for fp in fl:
+                df_d = pd.read_parquet(fp, columns=["problem", "solution"])
+                idxs_d = list(range(len(df_d)))
+                rng_d.shuffle(idxs_d)
+                for r_i in idxs_d:
+                    r_d = df_d.iloc[r_i]
+                    yield str(r_d["problem"]).strip(), str(r_d["solution"]).strip()
+
     def _iter_episodes(self) -> Iterator[Dict[str, Any]]:
         wi = torch.utils.data.get_worker_info()
-        rng = random.Random(self.seed + (wi.id if wi is not None else 0))
+        wid = wi.id if wi is not None else 0
+        rng = random.Random(self.seed + wid)
+        drill_gen = self._iter_drill_pairs(self.seed + 5555 + wid) if (self.drill_files and self.drill_ratio > 0.0) else None
         eos_id = getattr(self.tokenizer, "eos_token_id", None) or 0
         seen = 0
         while True:
@@ -221,9 +248,12 @@ class NuminaMathContinuousStreamDataset(IterableDataset):
                         seen += 1
                         continue
                     seen += 1
-                    row = df.iloc[row_i]
-                    prob_str = str(row["problem"]).strip()
-                    sol_str = str(row["solution"]).strip()
+                    if drill_gen is not None and rng.random() < self.drill_ratio:
+                        prob_str, sol_str = next(drill_gen)
+                    else:
+                        row = df.iloc[row_i]
+                        prob_str = str(row["problem"]).strip()
+                        sol_str = str(row["solution"]).strip()
                     boxed = self._extract_last_boxed(sol_str)
                     ep_events: List[Dict[str, Any]] = []
 
@@ -239,8 +269,15 @@ class NuminaMathContinuousStreamDataset(IterableDataset):
                         x_full = full[:-1]
                         y_full = ([-100] * max(0, len(p_ids) - 1)) + s_ids
                     elif boxed is not None:
-                        # 50% — полный CoT: <think>\n{solution}\n</think>\nAnswer: $\boxed{...}$<eos>
-                        prompt_str = f"User: {prob_str}\n\nAssistant: <think>\n"
+                        # Полный CoT: в 50% добавляем System-префикс (совпадение с форматом eval и GRPO)
+                        if rng.random() < 0.5:
+                            sys_p = (
+                                "You are a mathematical reasoning assistant. Solve the problem step by step inside <think>...</think>. "
+                                "After </think>, write only the concise final answer inside \\boxed{answer}."
+                            )
+                            prompt_str = f"System: {sys_p}\n\nUser: {prob_str}\n\nAssistant: <think>\n"
+                        else:
+                            prompt_str = f"User: {prob_str}\n\nAssistant: <think>\n"
                         p_ids = self.tokenizer.encode(prompt_str, add_special_tokens=False)
                         if self.arith_processor is not None:
                             self.arith_processor.inject_synthetic = (rng.random() < self.arith_aug_prob)
@@ -328,6 +365,8 @@ class NuminaMathContinuousStreamDataset(IterableDataset):
                     for c in range(self.num_chunks)
                 ],
                 "reset_mask": reset_mask,
+                "domains": ["math"] * B,
+                "is_memory_mask": torch.zeros(B, dtype=torch.float32),
             }
             if self.train_arith:
                 from src.arith_module import build_chunk_eq_events
@@ -377,6 +416,7 @@ class Phase25ContinuousStreamDataset(IterableDataset):
         tokenizer=None,
         train_arith: bool = False,
         arith_aug_prob: float = 0.65,
+        max_episode_tokens: int = 4096,
     ):
         super().__init__()
         if not os.path.exists(manifest_path):
@@ -390,6 +430,18 @@ class Phase25ContinuousStreamDataset(IterableDataset):
             df = df[df["source_id"].isin(allowed)].reset_index(drop=True)
         if len(df) == 0:
             raise ValueError(f"После фильтра sources={sources} в {manifest_path} не осталось эпизодов")
+
+        if max_episode_tokens > 0 and (not babilong_override_manifest) and "token_length" in df.columns:
+            short_df = df[df["token_length"] <= int(max_episode_tokens)].reset_index(drop=True)
+            if len(short_df) > 0:
+                print(f"[Phase25Stream] Фильтр 0..{max_episode_tokens} токенов: оставлено {len(short_df)}/{len(df)} эпизодов")
+                df = short_df
+            else:
+                min_l = int(df["token_length"].min())
+                print(
+                    f"[Phase25Stream Предупреждение] В манифесте нет эпизодов <= {max_episode_tokens} токенов "
+                    f"(мин. длина: {min_l}). Укажите --babilong_override_manifest с 0-4k набором!"
+                )
 
         self.manifest = df
         self.total_episodes = len(df)
@@ -557,7 +609,8 @@ class Phase25ContinuousStreamDataset(IterableDataset):
                                         "b": frag["b"],
                                     })
 
-                yield {"x": x_full, "y": y_full, "events": ep_events}
+                src_id = str(row.get("source_id", "memory"))
+                yield {"x": x_full, "y": y_full, "events": ep_events, "source_id": src_id}
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         ep_iter = self._iter_episodes()
@@ -600,6 +653,8 @@ class Phase25ContinuousStreamDataset(IterableDataset):
                     for c in range(self.num_chunks)
                 ],
                 "reset_mask": reset_mask,
+                "domains": [str(streams[b].get("source_id", "memory")) for b in range(B)],
+                "is_memory_mask": torch.ones(B, dtype=torch.float32),
             }
             if self.train_arith:
                 from src.arith_module import build_chunk_eq_events
@@ -622,3 +677,100 @@ class Phase25ContinuousStreamDataset(IterableDataset):
                     for c in range(self.num_chunks)
                 ]
             yield out_batch
+
+
+class MixedContinuousStreamDataset(IterableDataset):
+    """
+    Непрерывный мультидоменный поток для режима joint:
+      - Ведёт B независимых непрерывных слотов.
+      - Каждый слот ДОЧИТЫВАЕТ текущий эпизод (0-4k babilong или полный CoT NuminaMath)
+        до конца без прерывания состояния S_l / ROSA / Engram.
+      - Только при завершении эпизода (reset_mask[b]=True) слот выбирает следующий эпизод
+        из memory-потока с вероятностью memory_ratio или из math-потока с вероятностью 1 - memory_ratio.
+    """
+
+    def __init__(
+        self,
+        math_stream: NuminaMathContinuousStreamDataset,
+        mem_stream: Phase25ContinuousStreamDataset,
+        batch_size: int = 2,
+        memory_ratio: float = 0.35,
+        window_len: int = 512,
+        chunk_size: int = 128,
+        seed: int = 42,
+        code_stream: Optional[Phase25ContinuousStreamDataset] = None,
+        code_ratio: float = 0.0,
+    ):
+        super().__init__()
+        self.math_stream = math_stream
+        self.mem_stream = mem_stream
+        self.code_stream = code_stream
+        self.batch_size = max(1, int(batch_size))
+        self.memory_ratio = float(min(max(memory_ratio, 0.0), 1.0))
+        self.code_ratio = float(min(max(code_ratio, 0.0), max(0.0, 1.0 - self.memory_ratio))) if code_stream is not None else 0.0
+        self.window_len = int(window_len)
+        self.chunk_size = int(chunk_size)
+        self.num_chunks = self.window_len // self.chunk_size
+        self.seed = int(seed)
+
+    def __iter__(self) -> Iterator[Dict[str, Any]]:
+        wi = torch.utils.data.get_worker_info()
+        rng = random.Random(self.seed + 777 + (wi.id if wi is not None else 0))
+        math_iter = self.math_stream._iter_episodes()
+        mem_iter = self.mem_stream._iter_episodes()
+        code_iter = self.code_stream._iter_episodes() if self.code_stream is not None else None
+
+        B = self.batch_size
+        streams: List[Optional[Dict[str, Any]]] = [None] * B
+        slot_domains: List[str] = ["math"] * B
+        offsets = [0] * B
+        is_starts = [True] * B
+
+        while True:
+            tok_win = torch.zeros((B, self.window_len), dtype=torch.long)
+            tgt_win = torch.full((B, self.window_len), -100, dtype=torch.long)
+            reset_mask = [False] * B
+
+            for b in range(B):
+                if streams[b] is None or offsets[b] >= len(streams[b]["x"]):
+                    r_pick = rng.random()
+                    if r_pick < self.memory_ratio:
+                        streams[b] = next(mem_iter)
+                        slot_domains[b] = str(streams[b].get("source_id", "memory"))
+                    elif code_iter is not None and r_pick < (self.memory_ratio + self.code_ratio):
+                        streams[b] = next(code_iter)
+                        slot_domains[b] = str(streams[b].get("source_id", "code"))
+                    else:
+                        streams[b] = next(math_iter)
+                        slot_domains[b] = "math"
+                    offsets[b] = 0
+                    is_starts[b] = True
+
+                ep = streams[b]
+                off = offsets[b]
+                reset_mask[b] = bool(is_starts[b])
+                is_starts[b] = False
+
+                x_slice = ep["x"][off : off + self.window_len]
+                y_slice = ep["y"][off : off + self.window_len]
+                n_cur = len(x_slice)
+                if n_cur > 0:
+                    x_t = torch.from_numpy(x_slice.copy()) if isinstance(x_slice, np.ndarray) else torch.tensor(x_slice, dtype=torch.long)
+                    y_t = torch.from_numpy(y_slice.copy()) if isinstance(y_slice, np.ndarray) else torch.tensor(y_slice, dtype=torch.long)
+                    tok_win[b, :n_cur] = x_t
+                    tgt_win[b, :n_cur] = y_t
+                offsets[b] = off + self.window_len
+
+            yield {
+                "token_chunks": [
+                    tok_win[:, c * self.chunk_size : (c + 1) * self.chunk_size]
+                    for c in range(self.num_chunks)
+                ],
+                "target_chunks": [
+                    tgt_win[:, c * self.chunk_size : (c + 1) * self.chunk_size]
+                    for c in range(self.num_chunks)
+                ],
+                "reset_mask": reset_mask,
+                "domains": list(slot_domains),
+                "is_memory_mask": torch.tensor([0.0 if d == "math" else 1.0 for d in slot_domains], dtype=torch.float32),
+            }

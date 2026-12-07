@@ -1,3 +1,5 @@
+# tests\test_inference_phase2.py
+# test_inference_phase2.py
 # -*- coding: utf-8 -*-
 """
 Тест реального инференса гибридной модели RWKV-7 (1.5B) + K2-Horizon (0.9B) с весами Фазы 2.

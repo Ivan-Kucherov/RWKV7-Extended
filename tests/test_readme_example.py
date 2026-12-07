@@ -1,3 +1,5 @@
+# tests\test_readme_example.py
+# test_readme_example.py
 # -*- coding: utf-8 -*-
 import sys
 import os
